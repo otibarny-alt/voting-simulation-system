@@ -4180,16 +4180,34 @@ def membership_self_photo(kind):
   current=membership_source_row(national_id) or {}
   latest=latest_membership_request(national_id)
   values=dict(current)
-  if not current and latest and latest.get("request_data"):
-   values.update(latest["request_data"])
+  if latest and latest.get("request_data"):
+   if not current:
+    values.update(latest["request_data"])
+   elif not str(values.get("member_passport_photo") or "").strip():
+    values["member_passport_photo"]=latest["request_data"].get("member_passport_photo") or ""
+  if not str(values.get("member_passport_photo") or "").strip():
+   try:
+    values["member_passport_photo"]=(_load_membership_csv().get(national_id) or {}).get("member_passport_photo") or ""
+   except Exception:
+    pass
   key="member_id_photo" if kind=="id" else "member_passport_photo"
   photo_ref=str(values.get(key) or "").strip()
   if photo_ref.lower().startswith(("https://","http://")):
    media=photo_ref
   else:
+   # The master register stores the Kobo media filename, not its download URL.
+   # Refreshing the membership CSV/media index resolves that filename after a
+   # new upload or process restart; otherwise the cache may still be empty.
+   _load_membership_csv()
    filename=photo_ref.replace("\\","/").split("/")[-1]
    item=_MEMBERSHIP_CSV_CACHE["media"].get(filename.lower()) if filename else None
    media=item.get("content") if item else None
+   # Legacy Kobo photographs may be submission attachments rather than form
+   # media files. Resolve the member's latest attachment when no media-file
+   # match exists.
+   if not media:
+    kobo_row=_lookup_member_kobo(national_id)
+    media=attachment_url(kobo_row or {},kind)
   if not media:
    return Response(status=404)
   response=requests.get(media,headers=kobo_headers(),timeout=25,stream=True)
@@ -8447,10 +8465,29 @@ def membership_application():
  if current:
   candidate_locked,candidate_lock_error=candidate_registration_lock(national_id)
  values=dict(current or {})
- if latest and not current and latest.get("request_data"):
-  values.update(latest["request_data"])
+ if latest and latest.get("request_data"):
+  request_values=latest["request_data"]
+  if not current:
+   values.update(request_values)
+  else:
+   # Older master-register imports may predate the DOB, gender and passport
+   # columns. Preserve the authoritative master row, but repair its blank
+   # presentation fields from the member's most recent saved request.
+   for key in ("dob","gender","member_passport_photo"):
+    if not str(values.get(key) or "").strip() and str(request_values.get(key) or "").strip():
+     values[key]=request_values[key]
+ if current and any(not str(values.get(key) or "").strip() for key in ("dob","gender","member_passport_photo")):
+  try:
+   legacy=dict(_load_membership_csv().get(national_id) or {})
+  except Exception as exc:
+   app.logger.warning("Legacy membership enrichment unavailable for %s: %s",national_id,exc)
+   legacy={}
+  for key in ("dob","gender","member_passport_photo"):
+   if not str(values.get(key) or "").strip() and str(legacy.get(key) or "").strip():
+    values[key]=legacy[key]
  if values.get("dob"):
   values["dob"]=normalize_membership_dob(values.get("dob"))
+ values["gender"]=str(values.get("gender") or "").strip().upper()
  values.setdefault("phone_no",session.get("membership_member_phone",""))
  if not current:
   values["odm_membership_no"]=active_party_brand()["membership_prefix"]+national_id
