@@ -573,10 +573,10 @@ def apply_party_branding_to_html(response):
   addon=f'''<style id="party-brand-theme">:root{{--party-primary:{brand['primary']};--party-secondary:{brand['secondary']};--party-accent:{brand['accent']}}}
   header{{border-bottom-color:var(--party-primary)!important}} a.button,button,.btn,.save,.master-action,.verification-admin-link{{border-color:var(--party-primary)}}
   .party-brand-chip{{background:var(--party-accent);border-left:6px solid var(--party-primary)}}
-  #global-main-dashboard-nav{{box-sizing:border-box;width:calc(100% - 36px);max-width:620px;margin:20px auto 12px;display:flex;justify-content:flex-start;position:relative;z-index:20}}
-  #global-main-dashboard-link{{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:7px;max-width:100%;padding:11px 16px;border:3px solid var(--party-primary,#ef7d00);border-radius:10px;background:#111;color:#fff!important;text-decoration:none;font:800 16px/1.2 Arial,sans-serif;box-shadow:0 4px 14px #0003;white-space:normal;text-align:center}}
-  #global-main-dashboard-link:hover,#global-main-dashboard-link:focus{{background:var(--party-primary,#ef7d00);color:#111!important;outline:2px solid #111;outline-offset:2px}}
-  @media(max-width:600px){{#global-main-dashboard-nav{{width:calc(100% - 24px);margin:12px auto 10px}}#global-main-dashboard-link{{box-sizing:border-box;width:100%;padding:12px 14px;font-size:16px;text-align:center}}}}
+  #global-main-dashboard-nav{{box-sizing:border-box;width:calc(100% - 36px);max-width:620px;margin:20px auto 12px;display:flex;justify-content:flex-start;gap:10px;flex-wrap:wrap;position:relative;z-index:20}}
+  #global-main-dashboard-link,#global-terminal-licence-link{{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:7px;max-width:100%;padding:11px 16px;border:3px solid var(--party-primary,#ef7d00);border-radius:10px;background:#111;color:#fff!important;text-decoration:none;font:800 16px/1.2 Arial,sans-serif;box-shadow:0 4px 14px #0003;white-space:normal;text-align:center}}
+  #global-main-dashboard-link:hover,#global-main-dashboard-link:focus,#global-terminal-licence-link:hover,#global-terminal-licence-link:focus{{background:var(--party-primary,#ef7d00);color:#111!important;outline:2px solid #111;outline-offset:2px}}
+  @media(max-width:600px){{#global-main-dashboard-nav{{width:calc(100% - 24px);margin:12px auto 10px}}#global-main-dashboard-link,#global-terminal-licence-link{{box-sizing:border-box;width:100%;padding:12px 14px;font-size:16px;text-align:center}}}}
   @media print{{#global-main-dashboard-nav{{display:none!important}}}}</style>
   <script id="party-brand-text">(()=>{{const clean=v=>v.replace(/Orange Democratic Movement/gi,'Party').replace(/\\bODM\\b/gi,'Party');const apply=()=>{{document.title=clean(document.title);const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n;while(n=w.nextNode()){{if(['SCRIPT','STYLE','TEXTAREA','OPTION'].includes(n.parentElement?.tagName))continue;n.nodeValue=clean(n.nodeValue)}}}};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',apply);else apply();}})();</script>
   <script id="party-brand-live-banner">(()=>{{
@@ -587,7 +587,10 @@ def apply_party_branding_to_html(response):
   <script id="render-fallback-worker">if("serviceWorker" in navigator){{window.addEventListener("load",()=>navigator.serviceWorker.register("/service-worker-v23-213.js",{{scope:"/"}}).catch(()=>{{}}));}}</script>'''
   html=html.replace("</head>",addon+"</head>")
   if 'id="global-main-dashboard-link"' not in html:
-   dashboard_link=f'''<nav id="global-main-dashboard-nav" aria-label="Main navigation"><a id="global-main-dashboard-link" href="{url_for('main_navigation_dashboard')}" aria-label="Back to Main Navigation" title="Return to Main Navigation Dashboard">← Back to Main Navigation</a></nav>'''
+   licence_link=""
+   if app.jinja_env.globals["terminal_licences_enabled"]() and not request.path.startswith("/stream-licences"):
+    licence_link=f'<a id="global-terminal-licence-link" href="{url_for("terminal_licensing.purchase")}">Terminals License</a>'
+   dashboard_link=f'''<nav id="global-main-dashboard-nav" aria-label="Main navigation"><a id="global-main-dashboard-link" href="{url_for('main_navigation_dashboard')}" aria-label="Back to Main Navigation" title="Return to Main Navigation Dashboard">← Back to Main Navigation</a>{licence_link}</nav>'''
    html=re.sub(r"(?i)(<body(?:\s[^>]*)?>)",lambda match:match.group(1)+dashboard_link,html,count=1)
   response.set_data(html)
   response.headers["Content-Length"]=str(len(response.get_data()))

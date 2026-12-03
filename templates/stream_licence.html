@@ -11,7 +11,7 @@
            border: 1px solid #ddd; border-radius: 12px; }
     h1 { line-height: 1.2; }
     form { margin-top: 1.25rem; }
-    input { display: block; box-sizing: border-box; width: 100%; padding: .65rem; margin: .4rem 0 1rem; }
+    input, select { display: block; box-sizing: border-box; width: 100%; padding: .65rem; margin: .4rem 0 1rem; }
     button { background: #111; color: white; border: 2px solid #ef7d00; border-radius: 7px;
              font-weight: 700; padding: .6rem .9rem; cursor: pointer; }
     .notice { padding: .7rem; background: #fff1c7; border-radius: 5px; }
@@ -22,16 +22,33 @@
 </head>
 <body>
 <main>
-  <h1>{% if page == 'invite' %}Create stream checkout link{% elif page == 'claim' %}Retrieve terminal credentials{% else %}Pay for a stream licence{% endif %}</h1>
+  <h1>{% if page == 'purchase' %}Terminals License{% elif page == 'invite' %}Create stream checkout link{% elif page == 'claim' %}Retrieve terminal credentials{% else %}Pay for a stream licence{% endif %}</h1>
   {% if mode == 'sandbox' %}<p class="notice">M-PESA sandbox. This checkout issues sample credentials only.</p>{% endif %}
-  <h2>{{ row.stream }}</h2>
-  <p>{{ row.polling_station }}{% if row.polling_station_code %} ({{ row.polling_station_code }}){% endif %} · {{ row.ward }} · {{ row.constituency }} · {{ row.county }}</p>
+  {% if row is defined %}<h2>{{ row.stream }}</h2>
+  <p>{{ row.polling_station }}{% if row.polling_station_code %} ({{ row.polling_station_code }}){% endif %} · {{ row.ward }} · {{ row.constituency }} · {{ row.county }}</p>{% endif %}
   {% if page != 'claim' %}
     <p><strong>KES {{ '{:,}'.format(amount) }}</strong> for Entrance Verification, Voting, and ID-to-Serial Lookup for this stream.</p>
   {% endif %}
   {% if error %}<p role="alert">{{ error }}</p>{% endif %}
 
-  {% if page == 'invite' %}
+  {% if page == 'purchase' %}
+    <form method="post" id="stream-purchase" data-locations="{{ url_for('.locations') }}" data-selection='{{ selection|tojson }}'>
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% for field, label in [('county','County'), ('constituency','Constituency'), ('ward','Ward'), ('station','Polling station'), ('stream','Stream')] %}
+        <label>{{ label }}<select name="{{ field }}" required disabled><option value="">Select {{ label|lower }}</option></select></label>
+      {% endfor %}
+      <p id="stream-selection-status" role="status"></p>
+      <label>{% if mode == 'production' %}Approved official’s email{% else %}Email for credential delivery{% endif %}
+        <input type="email" name="email" autocomplete="email" maxlength="254" value="{{ email }}" required>
+      </label>
+      <label>M-PESA phone number
+        <input type="tel" name="phone" autocomplete="tel" maxlength="24" value="{{ phone }}" required>
+      </label>
+      <button type="submit" disabled>Send KES {{ '{:,}'.format(amount) }} M-PESA prompt</button>
+      <noscript><p>Enable JavaScript to select your stream.</p></noscript>
+    </form>
+    <script src="{{ url_for('static', filename='stream_purchase.js') }}" defer></script>
+  {% elif page == 'invite' %}
     {% if link %}
       <p>Share this checkout link with the authorized official. Credentials will be sent to the approved email after payment.</p>
       <label>Checkout link<input value="{{ link }}" readonly></label>
@@ -67,6 +84,7 @@
     {% else %}
       <p class="notice">The payment request needs review. Contact the administrator with reference {{ order.id[:10] }} before attempting another payment.</p>
     {% endif %}
+    <p><a href="{{ url_for('.purchase') }}">Choose another stream</a></p>
   {% elif credentials %}
     <p class="notice">Save these credentials securely before leaving this page. The link can be used once.</p>
     <table>

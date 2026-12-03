@@ -249,6 +249,126 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         response.headers["X-Frame-Options"] = "DENY"
         return response
 
+    def normalize_phone(value):
+        phone = re.sub(r"[ +()-]", "", value)
+        if re.fullmatch(r"0[17][0-9]{8}", phone):
+            phone = "254" + phone[1:]
+        return phone if re.fullmatch(r"254[17][0-9]{8}", phone) else None
+
+    def valid_email(email):
+        return len(email) <= 254 and re.fullmatch(
+            r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+", email, flags=re.ASCII
+        )
+
+    def start_payment(order_id, phone, settings):
+        with db() as conn:
+            reserved = conn.execute(
+                """UPDATE terminal_stream_licenses SET state='starting',
+                   checkout_id=NULL, checked_at=NULL
+                   WHERE id=%s AND state IN ('ready','failed') RETURNING id""",
+                (order_id,),
+            ).fetchone()
+        if reserved:
+            callback = absolute(settings, "callback", token=signature("callback").dumps(order_id))
+            state, checkout_id = "review", None
+            try:
+                data = settings.start(order_id, phone, callback)
+                if str(data.get("ResponseCode")) == "0" and data.get("CheckoutRequestID"):
+                    state, checkout_id = "pending", data["CheckoutRequestID"]
+                elif data.get("errorCode") and not data.get("CheckoutRequestID"):
+                    state = "failed"
+            except (requests.RequestException, ValueError, KeyError):
+                current_app.logger.warning("Daraja STK initiation needs review for licence %s", order_id)
+            with db() as conn:
+                conn.execute(
+                    "UPDATE terminal_stream_licenses SET state=%s, checkout_id=%s WHERE id=%s",
+                    (state, checkout_id, order_id),
+                )
+
+    catalog_source = None
+    catalog_nodes = {}
+
+    def catalog():
+        nonlocal catalog_source, catalog_nodes
+        rows = assignments()
+        if rows is not catalog_source:
+            nodes = {"": {}}
+            for row in rows:
+                labels = [row[field] for field in AREA[:4]]
+                if not all(labels) or not row["stream"]:
+                    continue
+                parent = ""
+                for depth, label in enumerate(labels, 1):
+                    path = labels[:depth]
+                    if depth == 4:
+                        path.append(row["polling_station_code"])
+                    key = hashlib.sha256(json.dumps(path).encode()).hexdigest()
+                    display = label
+                    if depth == 4 and row["polling_station_code"].isdigit():
+                        display = f"{label} ({row['polling_station_code']})"
+                    nodes.setdefault(parent, {})[key] = display
+                    parent = key
+                nodes.setdefault(parent, {})[stream_key(row)] = row["stream"]
+            catalog_nodes = nodes
+            catalog_source = rows
+        return catalog_nodes
+
+    @bp.get("/locations")
+    def locations():
+        config()
+        options = catalog().get(request.args.get("parent", ""), {})
+        return {"options": sorted(options.items(), key=lambda item: (item[1].casefold(), item[0]))}
+
+    @bp.route("/", methods=["GET", "POST"])
+    def purchase():
+        settings = config()
+        error = None
+        selection = {}
+        if request.method == "POST":
+            validate_form()
+            selection = {field: request.form.get(field, "") for field in
+                         ("county", "constituency", "ward", "station", "stream")}
+            parent = ""
+            valid_path = True
+            nodes = catalog()
+            for key in selection.values():
+                if key not in nodes.get(parent, {}):
+                    valid_path = False
+                    break
+                parent = key
+            email = request.form.get("email", "").strip()
+            phone = normalize_phone(request.form.get("phone", ""))
+            if not valid_path:
+                error = "Select a county, constituency, ward, polling station and stream."
+            elif not valid_email(email):
+                error = "Enter a valid email address."
+            elif not phone:
+                error = "Enter a valid Kenyan M-PESA number."
+            else:
+                key = selection["stream"]
+                find_assignment(key)
+                with db() as conn:
+                    conn.execute(SCHEMA)
+                    if settings.mode == "sandbox":
+                        conn.execute(
+                            """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
+                               VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO NOTHING""",
+                            (secrets.token_hex(16), settings.mode, key, email),
+                        )
+                    order = conn.execute(
+                        """SELECT id,email FROM terminal_stream_licenses
+                           WHERE mode=%s AND stream_key=%s""", (settings.mode, key),
+                    ).fetchone()
+                if not order or order["email"].casefold() != email.casefold():
+                    error = "This email is not approved for this stream. Contact your administrator."
+                else:
+                    start_payment(order["id"], phone, settings)
+                    token = signature("invite").dumps(order["id"])
+                    return redirect(url_for(".checkout", token=token), code=303)
+        return render_template("stream_licence.html", page="purchase", amount=PRICE,
+                               csrf=form_token(), error=error, mode=settings.mode, selection=selection,
+                               email=request.form.get("email", ""), phone=request.form.get("phone", ""))
+
     @bp.route("/admin", methods=["GET", "POST"])
     def invite():
         if not admin_logged_in():
@@ -260,7 +380,7 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         if request.method == "POST":
             validate_form()
             email = request.form.get("email", "").strip()
-            if len(email) > 254 or not re.fullmatch(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+", email, flags=re.ASCII):
+            if not valid_email(email):
                 abort(400, "Enter a valid official email address.")
             with db() as conn:
                 conn.execute(SCHEMA)
@@ -292,35 +412,11 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             if request.form.get("action") == "status":
                 order = reconcile(order, settings)
             elif request.form.get("action") == "pay" and order["state"] in {"ready", "failed"}:
-                phone = re.sub(r"[ +()-]", "", request.form.get("phone", ""))
-                if re.fullmatch(r"0[17][0-9]{8}", phone):
-                    phone = "254" + phone[1:]
-                if not re.fullmatch(r"254[17][0-9]{8}", phone):
+                phone = normalize_phone(request.form.get("phone", ""))
+                if not phone:
                     error = "Enter a valid Kenyan M-PESA number."
                 else:
-                    with db() as conn:
-                        reserved = conn.execute(
-                            """UPDATE terminal_stream_licenses SET state='starting',
-                               checkout_id=NULL, checked_at=NULL
-                               WHERE id=%s AND state IN ('ready','failed') RETURNING id""",
-                            (order_id,),
-                        ).fetchone()
-                    if reserved:
-                        callback = absolute(settings, "callback", token=signature("callback").dumps(order_id))
-                        state, checkout_id = "review", None
-                        try:
-                            data = settings.start(order_id, phone, callback)
-                            if str(data.get("ResponseCode")) == "0" and data.get("CheckoutRequestID"):
-                                state, checkout_id = "pending", data["CheckoutRequestID"]
-                            elif data.get("errorCode") and not data.get("CheckoutRequestID"):
-                                state = "failed"
-                        except (requests.RequestException, ValueError, KeyError):
-                            current_app.logger.warning("Daraja STK initiation needs review for licence %s", order_id)
-                        with db() as conn:
-                            conn.execute(
-                                "UPDATE terminal_stream_licenses SET state=%s, checkout_id=%s WHERE id=%s",
-                                (state, checkout_id, order_id),
-                            )
+                    start_payment(order_id, phone, settings)
                     return redirect(url_for(".checkout", token=token), code=303)
         return render_template("stream_licence.html", page="checkout", row=row, order=order,
                                amount=PRICE, csrf=form_token(), error=error, mode=settings.mode)
