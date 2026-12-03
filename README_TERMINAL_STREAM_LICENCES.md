@@ -49,3 +49,16 @@ In production the administrator must approve the delivery address in the
 station credentials page by creating a checkout link for the stream. The buyer
 can then start checkout from the public page using that address. The administrator
 can also share the existing individual checkout link directly.
+
+## Purchase status and duplicate charges
+
+The stream selector and the protected station credentials table show
+**Available**, **Payment pending**, **Payment under review**, or **Purchased**.
+These labels are read from the shared voting database for the active Daraja
+environment. They show payment state independently of email delivery.
+
+The database allows one order per stream per Daraja environment. An atomic
+state update permits a new STK request only for an available order. A stale page
+or a repeated submission opens the existing checkout after the email check.
+Users with the order email can choose **Open existing checkout** to check payment
+and email delivery without requesting another prompt.

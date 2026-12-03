@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Polling-stream terminal licence</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='stream_status.css') }}">
   <style>
     body { background: #f4f6f8; }
     main { max-width: 700px; margin: 2rem auto; padding: 1.5rem; background: white;
@@ -37,7 +38,7 @@
       {% for field, label in [('county','County'), ('constituency','Constituency'), ('ward','Ward'), ('station','Polling station'), ('stream','Stream')] %}
         <label>{{ label }}<select name="{{ field }}" required disabled><option value="">Select {{ label|lower }}</option></select></label>
       {% endfor %}
-      <p id="stream-selection-status" role="status"></p>
+      <p id="stream-selection-status" class="stream-status" role="status"></p>
       <label>{% if mode == 'production' %}Approved official’s email{% else %}Email for credential delivery{% endif %}
         <input type="email" name="email" autocomplete="email" maxlength="254" value="{{ email }}" required>
       </label>
@@ -63,6 +64,7 @@
     {% endif %}
     <p><a href="{{ url_for('terminal_credentials_lookup', county=row.county, constituency=row.constituency, ward=row.ward, polling_station=row.polling_station) }}">Back to station credentials</a></p>
   {% elif page == 'checkout' %}
+    <p class="stream-status" data-status="{{ purchase_status }}">{{ purchase_status }}</p>
     {% if order.state in ['ready', 'failed'] %}
       {% if order.state == 'failed' %}<p class="notice">Payment was unsuccessful. You can request a new prompt.</p>{% endif %}
       <p>The credentials link will be sent to the email address approved by your administrator.</p>

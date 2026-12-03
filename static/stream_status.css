@@ -1,0 +1,45 @@
+[data-status="Status unavailable"] {
+  --status-background: #edf1f5;
+  --status-ink: #253446;
+  --status-border: #75869a;
+}
+
+[data-status="Available"] {
+  --status-background: #dcfce7;
+  --status-ink: #14532d;
+  --status-border: #15803d;
+}
+
+[data-status="Payment pending"],
+[data-status="Payment under review"] {
+  --status-background: #fef3c7;
+  --status-ink: #713f12;
+  --status-border: #a16207;
+}
+
+[data-status="Purchased"] {
+  --status-background: #fee2e2;
+  --status-ink: #7f1d1d;
+  --status-border: #b91c1c;
+}
+
+.stream-status[data-status] {
+  display: inline-block;
+  background: var(--status-background);
+  color: var(--status-ink);
+  border: 2px solid var(--status-border);
+  border-radius: .5rem;
+  padding: .35rem .75rem;
+  font-size: 1rem;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.stream-status:empty {
+  margin: 0;
+}
+
+select[name="stream"] option[data-status] {
+  background-color: var(--status-background);
+  color: var(--status-ink);
+}

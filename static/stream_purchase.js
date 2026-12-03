@@ -17,6 +17,8 @@
     phone.required = !existing;
     submit.disabled = !stream.value;
     submit.textContent = existing ? "Open existing checkout" : submit.dataset.payLabel;
+    if (label) status.dataset.status = label;
+    else delete status.dataset.status;
     status.textContent = label;
   }
 

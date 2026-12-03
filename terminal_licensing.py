@@ -463,6 +463,7 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                     start_payment(order_id, phone, settings)
                     return redirect(url_for(".checkout", token=token), code=303)
         return render_template("stream_licence.html", page="checkout", row=row, order=order,
+                               purchase_status=STATUS_LABELS.get(order["state"], "Payment under review"),
                                amount=PRICE, csrf=form_token(), error=error, mode=settings.mode)
 
     @bp.post("/callback/<token>")
