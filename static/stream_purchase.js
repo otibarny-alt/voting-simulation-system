@@ -3,15 +3,29 @@
   const selects = Array.from(form.querySelectorAll("select"));
   const submit = form.querySelector("button[type=submit]");
   const status = document.getElementById("stream-selection-status");
+  const phone = form.elements.phone;
+  const action = form.elements.action;
+  const stream = selects[selects.length - 1];
   const saved = JSON.parse(form.dataset.selection);
   let generation = 0;
+
+  function updateStreamAction() {
+    const label = stream.selectedOptions[0]?.dataset.status || "";
+    const existing = Boolean(label && label !== "Available");
+    action.value = existing ? "status" : "pay";
+    phone.disabled = existing;
+    phone.required = !existing;
+    submit.disabled = !stream.value;
+    submit.textContent = existing ? "Open existing checkout" : submit.dataset.payLabel;
+    status.textContent = label;
+  }
 
   function clearFrom(index) {
     for (const select of selects.slice(index)) {
       select.options.length = 1;
       select.disabled = true;
     }
-    submit.disabled = true;
+    updateStreamAction();
   }
 
   async function load(index, parent, version) {
@@ -25,7 +39,10 @@
       if (version !== generation) return false;
       const select = selects[index];
       for (const [key, name] of data.options) {
-        select.add(new Option(name, key));
+        const label = data.statuses?.[key];
+        const option = new Option(label ? `${name} — ${label}` : name, key);
+        if (label) option.dataset.status = label;
+        select.add(option);
       }
       select.disabled = !data.options.length;
       status.textContent = data.options.length ? "" : "No options available for this selection.";
@@ -43,11 +60,10 @@
       const version = ++generation;
       clearFrom(index + 1);
       status.textContent = "";
-      if (!select.value) return;
-      if (index === selects.length - 1) {
-        submit.disabled = false;
-      } else {
+      if (select.value && select !== stream) {
         await load(index + 1, select.value, version);
+      } else if (select === stream) {
+        updateStreamAction();
       }
     });
   });
@@ -65,6 +81,6 @@
       if (!select.value) return;
       parent = select.value;
     }
-    submit.disabled = false;
+    updateStreamAction();
   })();
 })();

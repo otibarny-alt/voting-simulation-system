@@ -44,7 +44,8 @@
       <label>M-PESA phone number
         <input type="tel" name="phone" autocomplete="tel" maxlength="24" value="{{ phone }}" required>
       </label>
-      <button type="submit" disabled>Send KES {{ '{:,}'.format(amount) }} M-PESA prompt</button>
+      <input type="hidden" name="action" value="pay">
+      <button type="submit" data-pay-label="Send KES {{ '{:,}'.format(amount) }} M-PESA prompt" disabled>Send KES {{ '{:,}'.format(amount) }} M-PESA prompt</button>
       <noscript><p>Enable JavaScript to select your stream.</p></noscript>
     </form>
     <script src="{{ url_for('static', filename='stream_purchase.js') }}" defer></script>

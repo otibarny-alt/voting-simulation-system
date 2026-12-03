@@ -12,6 +12,7 @@ from email.message import EmailMessage
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import psycopg
 import requests
 from flask import (
     Blueprint, abort, current_app, redirect, render_template, request, session, url_for,
@@ -19,6 +20,15 @@ from flask import (
 from itsdangerous import BadSignature, URLSafeSerializer, URLSafeTimedSerializer
 
 PRICE = 2600
+AVAILABLE_STATES = {"ready", "failed"}
+STATUS_LABELS = {
+    "ready": "Available",
+    "failed": "Available",
+    "starting": "Payment pending",
+    "pending": "Payment pending",
+    "review": "Payment under review",
+    "paid": "Purchased",
+}
 AREA = ("county", "constituency", "ward", "polling_station", "polling_station_code", "stream")
 ROLES = (
     ("Entrance Verification", "entrance_id", "entrance_password"),
@@ -285,14 +295,38 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                     (state, checkout_id, order_id),
                 )
 
+    def stream_statuses(settings, keys):
+        if not keys:
+            return {}
+        placeholders = ", ".join(["%s"] * len(keys))
+        with db() as conn:
+            conn.execute(SCHEMA)
+            orders = conn.execute(
+                f"""SELECT stream_key,state FROM terminal_stream_licenses
+                    WHERE mode=%s AND stream_key IN ({placeholders})""",
+                (settings.mode, *keys),
+            ).fetchall()
+        states = {row["stream_key"]: row["state"] for row in orders}
+        return {key: STATUS_LABELS.get(states.get(key, "ready"), "Payment under review") for key in keys}
+
+    def admin_statuses(rows):
+        settings = Daraja()
+        keys = [stream_key(row) for row in rows]
+        try:
+            return stream_statuses(settings, keys)
+        except (psycopg.Error, RuntimeError):
+            current_app.logger.warning("Stream purchase status is unavailable", exc_info=True)
+            return dict.fromkeys(keys, "Status unavailable")
+
     catalog_source = None
-    catalog_nodes = {}
+    catalog_data = ({}, set())
 
     def catalog():
-        nonlocal catalog_source, catalog_nodes
+        nonlocal catalog_source, catalog_data
         rows = assignments()
         if rows is not catalog_source:
             nodes = {"": {}}
+            stations = set()
             for row in rows:
                 labels = [row[field] for field in AREA[:4]]
                 if not all(labels) or not row["stream"]:
@@ -309,15 +343,21 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                     nodes.setdefault(parent, {})[key] = display
                     parent = key
                 nodes.setdefault(parent, {})[stream_key(row)] = row["stream"]
-            catalog_nodes = nodes
+                stations.add(parent)
+            catalog_data = (nodes, stations)
             catalog_source = rows
-        return catalog_nodes
+        return catalog_data
 
     @bp.get("/locations")
     def locations():
-        config()
-        options = catalog().get(request.args.get("parent", ""), {})
-        return {"options": sorted(options.items(), key=lambda item: (item[1].casefold(), item[0]))}
+        settings = config()
+        nodes, stations = catalog()
+        parent = request.args.get("parent", "")
+        options = nodes.get(parent, {})
+        result = {"options": sorted(options.items(), key=lambda item: (item[1].casefold(), item[0]))}
+        if parent in stations:
+            result["statuses"] = stream_statuses(settings, list(options))
+        return result
 
     @bp.route("/", methods=["GET", "POST"])
     def purchase():
@@ -330,7 +370,7 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                          ("county", "constituency", "ward", "station", "stream")}
             parent = ""
             valid_path = True
-            nodes = catalog()
+            nodes, _ = catalog()
             for key in selection.values():
                 if key not in nodes.get(parent, {}):
                     valid_path = False
@@ -338,31 +378,35 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                 parent = key
             email = request.form.get("email", "").strip()
             phone = normalize_phone(request.form.get("phone", ""))
+            status_only = request.form.get("action") == "status"
             if not valid_path:
                 error = "Select a county, constituency, ward, polling station and stream."
             elif not valid_email(email):
                 error = "Enter a valid email address."
-            elif not phone:
+            elif not phone and not status_only:
                 error = "Enter a valid Kenyan M-PESA number."
             else:
                 key = selection["stream"]
                 find_assignment(key)
                 with db() as conn:
                     conn.execute(SCHEMA)
-                    if settings.mode == "sandbox":
+                    if settings.mode == "sandbox" and not status_only:
                         conn.execute(
                             """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
                                VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO NOTHING""",
                             (secrets.token_hex(16), settings.mode, key, email),
                         )
                     order = conn.execute(
-                        """SELECT id,email FROM terminal_stream_licenses
+                        """SELECT id,email,state FROM terminal_stream_licenses
                            WHERE mode=%s AND stream_key=%s""", (settings.mode, key),
                     ).fetchone()
                 if not order or order["email"].casefold() != email.casefold():
-                    error = "This email is not approved for this stream. Contact your administrator."
+                    error = "Use the email associated with this stream or contact your administrator."
+                elif status_only and order["state"] in AVAILABLE_STATES:
+                    error = "There is no active purchase for this stream. Select it again to start checkout."
                 else:
-                    start_payment(order["id"], phone, settings)
+                    if not status_only and order["state"] in AVAILABLE_STATES:
+                        start_payment(order["id"], phone, settings)
                     token = signature("invite").dumps(order["id"])
                     return redirect(url_for(".checkout", token=token), code=303)
         return render_template("stream_licence.html", page="purchase", amount=PRICE,
@@ -411,7 +455,7 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             validate_form()
             if request.form.get("action") == "status":
                 order = reconcile(order, settings)
-            elif request.form.get("action") == "pay" and order["state"] in {"ready", "failed"}:
+            elif request.form.get("action") == "pay" and order["state"] in AVAILABLE_STATES:
                 phone = normalize_phone(request.form.get("phone", ""))
                 if not phone:
                     error = "Enter a valid Kenyan M-PESA number."
@@ -465,5 +509,6 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
     app.register_blueprint(bp)
     app.jinja_env.globals.update(
         terminal_licence_stream_key=stream_key,
+        terminal_licence_statuses=admin_statuses,
         terminal_licences_enabled=lambda: enabled(Daraja()),
     )
