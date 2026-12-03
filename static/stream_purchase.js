@@ -3,16 +3,31 @@
   const selects = Array.from(form.querySelectorAll("select"));
   const submit = form.querySelector("button[type=submit]");
   const status = document.getElementById("stream-selection-status");
+  const email = form.elements.email;
+  const confirmation = form.elements.confirm_email;
+  const confirmationLabel = document.getElementById("confirm-delivery-email");
   const phone = form.elements.phone;
   const action = form.elements.action;
   const stream = selects[selects.length - 1];
   const saved = JSON.parse(form.dataset.selection);
   let generation = 0;
 
+  function validateConfirmation() {
+    const mismatch = confirmation.value && confirmation.value.trim().toLowerCase() !== email.value.trim().toLowerCase();
+    confirmation.setCustomValidity(!confirmation.disabled && mismatch ? "Enter the same email address in both fields." : "");
+  }
+
+  email.addEventListener("input", validateConfirmation);
+  confirmation.addEventListener("input", validateConfirmation);
+
   function updateStreamAction() {
     const label = stream.selectedOptions[0]?.dataset.status || "";
     const existing = Boolean(label && label !== "Available");
     action.value = existing ? "status" : "pay";
+    confirmationLabel.hidden = existing;
+    confirmation.disabled = existing;
+    confirmation.required = !existing;
+    validateConfirmation();
     phone.disabled = existing;
     phone.required = !existing;
     submit.disabled = !stream.value;

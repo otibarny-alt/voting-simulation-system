@@ -270,6 +270,10 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+", email, flags=re.ASCII
         )
 
+    def confirmed_email(email):
+        confirmation = request.form.get("confirm_email", "").strip()
+        return valid_email(confirmation) and confirmation.casefold() == email.casefold()
+
     def start_payment(order_id, phone, settings):
         with db() as conn:
             reserved = conn.execute(
@@ -383,6 +387,8 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                 error = "Select a county, constituency, ward, polling station and stream."
             elif not valid_email(email):
                 error = "Enter a valid email address."
+            elif not status_only and not confirmed_email(email):
+                error = "Enter the same email address in both fields."
             elif not phone and not status_only:
                 error = "Enter a valid Kenyan M-PESA number."
             else:
@@ -421,28 +427,34 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         key = request.values.get("stream_key", "")
         row = find_assignment(key)
         link = None
+        error = None
+        email = ""
         if request.method == "POST":
             validate_form()
             email = request.form.get("email", "").strip()
             if not valid_email(email):
-                abort(400, "Enter a valid official email address.")
-            with db() as conn:
-                conn.execute(SCHEMA)
-                order = conn.execute(
-                    """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
-                       VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO NOTHING
-                       RETURNING id,email""", (secrets.token_hex(16), settings.mode, key, email),
-                ).fetchone()
-                if not order:
+                error = "Enter a valid official email address."
+            elif not confirmed_email(email):
+                error = "Enter the same email address in both fields."
+            else:
+                with db() as conn:
+                    conn.execute(SCHEMA)
                     order = conn.execute(
-                        "SELECT id,email FROM terminal_stream_licenses WHERE mode=%s AND stream_key=%s",
-                        (settings.mode, key),
+                        """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
+                           VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO NOTHING
+                           RETURNING id,email""", (secrets.token_hex(16), settings.mode, key, email),
                     ).fetchone()
-                if order["email"].casefold() != email.casefold():
-                    abort(409, "This stream already has a licence invitation for another email address.")
-            link = absolute(settings, "checkout", token=signature("invite").dumps(order["id"]))
+                    if not order:
+                        order = conn.execute(
+                            "SELECT id,email FROM terminal_stream_licenses WHERE mode=%s AND stream_key=%s",
+                            (settings.mode, key),
+                        ).fetchone()
+                    if order["email"].casefold() != email.casefold():
+                        abort(409, "This stream already has a licence invitation for another email address.")
+                link = absolute(settings, "checkout", token=signature("invite").dumps(order["id"]))
         return render_template("stream_licence.html", page="invite", row=row, link=link,
-                               amount=PRICE, key=key, csrf=form_token(), mode=settings.mode)
+                               amount=PRICE, key=key, csrf=form_token(), mode=settings.mode,
+                               email=email, error=error)
 
     @bp.route("/checkout/<token>", methods=["GET", "POST"])
     def checkout(token):

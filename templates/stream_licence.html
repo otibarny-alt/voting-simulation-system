@@ -42,6 +42,9 @@
       <label>{% if mode == 'production' %}Approved official’s email{% else %}Email for credential delivery{% endif %}
         <input type="email" name="email" autocomplete="email" maxlength="254" value="{{ email }}" required>
       </label>
+      <label id="confirm-delivery-email">Confirm email address
+        <input type="email" name="confirm_email" autocomplete="off" maxlength="254" required>
+      </label>
       <label>M-PESA phone number
         <input type="tel" name="phone" autocomplete="tel" maxlength="24" value="{{ phone }}" required>
       </label>
@@ -58,7 +61,8 @@
       <form method="post">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="stream_key" value="{{ key }}">
-        <label>Approved official’s email<input type="email" name="email" maxlength="254" required></label>
+        <label>Approved official’s email<input type="email" name="email" maxlength="254" value="{{ email }}" required></label>
+        <label>Confirm email address<input type="email" name="confirm_email" autocomplete="off" maxlength="254" required></label>
         <button type="submit">Create checkout link</button>
       </form>
     {% endif %}
