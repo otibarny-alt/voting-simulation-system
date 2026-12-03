@@ -1,0 +1,373 @@
+"""Per-stream M-PESA checkout and credential delivery."""
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import smtplib
+import ssl
+from datetime import datetime
+from email.message import EmailMessage
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+import requests
+from flask import (
+    Blueprint, abort, current_app, redirect, render_template, request, session, url_for,
+)
+from itsdangerous import BadSignature, URLSafeSerializer, URLSafeTimedSerializer
+
+PRICE = 2600
+AREA = ("county", "constituency", "ward", "polling_station", "polling_station_code", "stream")
+ROLES = (
+    ("Entrance Verification", "entrance_id", "entrance_password"),
+    ("Voting", "voting_id", "voting_password"),
+    ("ID-to-Serial Lookup", "serial_lookup_id", "serial_lookup_password"),
+)
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS terminal_stream_licenses (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    stream_key TEXT NOT NULL,
+    email TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready',
+    checkout_id TEXT UNIQUE,
+    checked_at TIMESTAMPTZ,
+    paid_at TIMESTAMPTZ,
+    emailed_at TIMESTAMPTZ,
+    claimed_at TIMESTAMPTZ,
+    UNIQUE (mode, stream_key)
+)
+"""
+
+
+def stream_key(row):
+    parts = [str(row.get(key) or "").strip() for key in (*AREA, "entrance_id")]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+class Daraja:
+    def __init__(self):
+        self.mode = os.getenv("TERMINAL_LICENSE_MODE", "").strip().lower()
+        self.base_url = os.getenv("TERMINAL_LICENSE_BASE_URL", "").strip().rstrip("/")
+        self.key = os.getenv("DARAJA_CONSUMER_KEY", "").strip()
+        self.secret = os.getenv("DARAJA_CONSUMER_SECRET", "").strip()
+        self.shortcode = os.getenv("DARAJA_SHORTCODE", "").strip()
+        self.passkey = os.getenv("DARAJA_PASSKEY", "").strip()
+        self.party_b = os.getenv("DARAJA_PARTY_B", "").strip() or self.shortcode
+        self.transaction_type = os.getenv("DARAJA_TRANSACTION_TYPE", "CustomerPayBillOnline")
+        url = urlsplit(self.base_url)
+        self.enabled = (
+            self.mode in {"sandbox", "production"} and url.scheme == "https"
+            and bool(url.hostname) and not any((url.username, url.password, url.path, url.query, url.fragment))
+            and all((self.key, self.secret, self.shortcode.isascii(), self.shortcode.isdigit(),
+                     self.party_b.isascii(), self.party_b.isdigit(), self.passkey))
+            and self.transaction_type in {"CustomerPayBillOnline", "CustomerBuyGoodsOnline"}
+        )
+        self.api_url = ("https://api.safaricom.co.ke" if self.mode == "production"
+                        else "https://sandbox.safaricom.co.ke")
+
+    def call(self, path, fields):
+        response = requests.get(
+            self.api_url + "/oauth/v1/generate",
+            params={"grant_type": "client_credentials"},
+            auth=(self.key, self.secret), timeout=(3, 8), allow_redirects=False,
+        )
+        response.raise_for_status()
+        access_token = response.json()["access_token"]
+        timestamp = datetime.now(ZoneInfo("Africa/Nairobi")).strftime("%Y%m%d%H%M%S")
+        password = base64.b64encode((self.shortcode + self.passkey + timestamp).encode()).decode()
+        response = requests.post(
+            self.api_url + path,
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"BusinessShortCode": self.shortcode, "Password": password,
+                  "Timestamp": timestamp, **fields},
+            timeout=(3, 10), allow_redirects=False,
+        )
+        # Daraja can return a structured payment rejection with HTTP 400.
+        if response.status_code != 400:
+            response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected Daraja response")
+        return data
+
+    def start(self, order, phone, callback):
+        return self.call("/mpesa/stkpush/v1/processrequest", {
+            "TransactionType": self.transaction_type, "Amount": PRICE,
+            "PartyA": phone, "PartyB": self.party_b, "PhoneNumber": phone,
+            "CallBackURL": callback, "AccountReference": "TL" + order[:10],
+            "TransactionDesc": "Stream licence",
+        })
+
+    def result(self, checkout_id):
+        data = self.call("/mpesa/stkpushquery/v1/query", {"CheckoutRequestID": checkout_id})
+        if data.get("CheckoutRequestID") != checkout_id or str(data.get("ResponseCode")) != "0":
+            return None
+        result = str(data.get("ResultCode"))
+        if result == "0":
+            return "paid"
+        if result in {"1", "1032", "1037", "2001"}:
+            return "failed"
+        return None
+
+
+def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
+    bp = Blueprint("terminal_licensing", __name__, url_prefix="/stream-licences")
+    def enabled(settings):
+        return (settings.enabled and bool(smtp["host"] and smtp["sender"])
+                and len(current_app.secret_key or "") >= 32)
+
+    def config():
+        settings = Daraja()
+        if not enabled(settings):
+            abort(503, "Stream licence checkout is currently unavailable.")
+        return settings
+
+    def signature(purpose, timed=False):
+        cls = URLSafeTimedSerializer if timed else URLSafeSerializer
+        return cls(current_app.secret_key, salt="terminal-licence-" + purpose)
+
+    def token_id(token, purpose, max_age=None):
+        try:
+            signer = signature(purpose, timed=max_age is not None)
+            return signer.loads(token, max_age=max_age) if max_age else signer.loads(token)
+        except BadSignature:
+            abort(404)
+
+    def absolute(settings, view, **params):
+        return settings.base_url + url_for("terminal_licensing." + view, **params)
+
+    def form_token():
+        return session.setdefault("stream_licence_csrf", secrets.token_urlsafe(24))
+
+    def validate_form():
+        if not secrets.compare_digest(request.form.get("csrf", "").encode(), form_token().encode()):
+            abort(403)
+
+    def find_assignment(key):
+        matches = [row for row in assignments() if stream_key(row) == key]
+        if len(matches) != 1:
+            abort(409, "The stream assignment must be reviewed by an administrator.")
+        row = matches[0]
+        for _, id_field, password_field in ROLES:
+            terminal_id = row.get(id_field)
+            if not terminal_id or not row.get(password_field):
+                abort(409, "The stream assignment is missing terminal credentials.")
+            if sum(item.get(id_field) == terminal_id for item in assignments()) != 1:
+                abort(409, "The stream assignment has a duplicate terminal ID.")
+        if any(
+            item.get("voting_id") == row["entrance_id"] or item.get("entrance_id") == row["voting_id"]
+            for item in assignments()
+        ):
+            abort(409, "The stream assignment shares an ID between entrance and voting roles.")
+        return row
+
+    def load(order_id, settings):
+        with db() as conn:
+            order = conn.execute(
+                "SELECT * FROM terminal_stream_licenses WHERE id=%s AND mode=%s",
+                (order_id, settings.mode),
+            ).fetchone()
+        if not order:
+            abort(404)
+        return order
+
+    def deliver(order_id, settings):
+        with db() as conn:
+            order = conn.execute(
+                "SELECT * FROM terminal_stream_licenses WHERE id=%s FOR UPDATE", (order_id,),
+            ).fetchone()
+            if order["state"] != "paid" or order["emailed_at"]:
+                return
+            link = absolute(settings, "claim", token=signature("claim", timed=True).dumps(order_id))
+            msg = EmailMessage()
+            msg["From"] = smtp["sender"]
+            msg["To"] = order["email"]
+            msg["Subject"] = "M-PESA payment confirmed — polling-stream terminal licence"
+            amount = f"KES {PRICE:,}"
+            test_notice = "Sandbox test. No live credentials will be issued.\n\n" if settings.mode == "sandbox" else ""
+            msg.set_content(
+                f"{test_notice}Payment confirmed for one polling stream ({amount}).\n"
+                f"Payment reference: {order['checkout_id']}\n\n"
+                f"Open this one-time link within 7 days to retrieve your terminal credentials:\n{link}\n"
+            )
+            context = ssl.create_default_context()
+            if smtp["ssl"]:
+                transport = smtplib.SMTP_SSL(smtp["host"], smtp["port"], timeout=8, context=context)
+            else:
+                transport = smtplib.SMTP(smtp["host"], smtp["port"], timeout=8)
+            with transport as server:
+                if not smtp["ssl"]:
+                    server.starttls(context=context)
+                if smtp["username"]:
+                    server.login(smtp["username"], smtp["password"])
+                server.send_message(msg)
+            conn.execute(
+                "UPDATE terminal_stream_licenses SET emailed_at=NOW() WHERE id=%s", (order_id,),
+            )
+
+    def reconcile(order, settings, deliver_email=True):
+        order_id = order["id"]
+        if order["state"] == "pending":
+            with db() as conn:
+                check = conn.execute(
+                    """UPDATE terminal_stream_licenses SET checked_at=NOW()
+                       WHERE id=%s AND state='pending'
+                       AND (checked_at IS NULL OR checked_at < NOW() - INTERVAL '15 seconds')
+                       RETURNING checkout_id""", (order_id,),
+                ).fetchone()
+            if check:
+                try:
+                    state = settings.result(check["checkout_id"])
+                except (requests.RequestException, ValueError, KeyError):
+                    state = None
+                    current_app.logger.warning("Daraja STK status query failed for licence %s", order_id)
+                if state:
+                    with db() as conn:
+                        conn.execute(
+                            """UPDATE terminal_stream_licenses SET state=%s,
+                               paid_at=CASE WHEN %s='paid' THEN NOW() ELSE NULL END
+                               WHERE id=%s AND state='pending' AND checkout_id=%s""",
+                            (state, state, order_id, check["checkout_id"]),
+                        )
+            order = load(order_id, settings)
+        if deliver_email and order["state"] == "paid" and not order["emailed_at"]:
+            try:
+                deliver(order_id, settings)
+            except (OSError, smtplib.SMTPException):
+                current_app.logger.warning("Credential email delivery failed for licence %s", order_id)
+            order = load(order_id, settings)
+        return order
+
+    @bp.after_request
+    def private_response(response):
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+        response.headers["X-Frame-Options"] = "DENY"
+        return response
+
+    @bp.route("/admin", methods=["GET", "POST"])
+    def invite():
+        if not admin_logged_in():
+            return redirect(url_for("repository_admin_login", next=request.full_path))
+        settings = config()
+        key = request.values.get("stream_key", "")
+        row = find_assignment(key)
+        link = None
+        if request.method == "POST":
+            validate_form()
+            email = request.form.get("email", "").strip()
+            if len(email) > 254 or not re.fullmatch(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+", email, flags=re.ASCII):
+                abort(400, "Enter a valid official email address.")
+            with db() as conn:
+                conn.execute(SCHEMA)
+                order = conn.execute(
+                    """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
+                       VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO NOTHING
+                       RETURNING id,email""", (secrets.token_hex(16), settings.mode, key, email),
+                ).fetchone()
+                if not order:
+                    order = conn.execute(
+                        "SELECT id,email FROM terminal_stream_licenses WHERE mode=%s AND stream_key=%s",
+                        (settings.mode, key),
+                    ).fetchone()
+                if order["email"].casefold() != email.casefold():
+                    abort(409, "This stream already has a licence invitation for another email address.")
+            link = absolute(settings, "checkout", token=signature("invite").dumps(order["id"]))
+        return render_template("stream_licence.html", page="invite", row=row, link=link,
+                               amount=PRICE, key=key, csrf=form_token(), mode=settings.mode)
+
+    @bp.route("/checkout/<token>", methods=["GET", "POST"])
+    def checkout(token):
+        settings = config()
+        order_id = token_id(token, "invite")
+        order = load(order_id, settings)
+        row = find_assignment(order["stream_key"])
+        error = None
+        if request.method == "POST":
+            validate_form()
+            if request.form.get("action") == "status":
+                order = reconcile(order, settings)
+            elif request.form.get("action") == "pay" and order["state"] in {"ready", "failed"}:
+                phone = re.sub(r"[ +()-]", "", request.form.get("phone", ""))
+                if re.fullmatch(r"0[17][0-9]{8}", phone):
+                    phone = "254" + phone[1:]
+                if not re.fullmatch(r"254[17][0-9]{8}", phone):
+                    error = "Enter a valid Kenyan M-PESA number."
+                else:
+                    with db() as conn:
+                        reserved = conn.execute(
+                            """UPDATE terminal_stream_licenses SET state='starting',
+                               checkout_id=NULL, checked_at=NULL
+                               WHERE id=%s AND state IN ('ready','failed') RETURNING id""",
+                            (order_id,),
+                        ).fetchone()
+                    if reserved:
+                        callback = absolute(settings, "callback", token=signature("callback").dumps(order_id))
+                        state, checkout_id = "review", None
+                        try:
+                            data = settings.start(order_id, phone, callback)
+                            if str(data.get("ResponseCode")) == "0" and data.get("CheckoutRequestID"):
+                                state, checkout_id = "pending", data["CheckoutRequestID"]
+                            elif data.get("errorCode") and not data.get("CheckoutRequestID"):
+                                state = "failed"
+                        except (requests.RequestException, ValueError, KeyError):
+                            current_app.logger.warning("Daraja STK initiation needs review for licence %s", order_id)
+                        with db() as conn:
+                            conn.execute(
+                                "UPDATE terminal_stream_licenses SET state=%s, checkout_id=%s WHERE id=%s",
+                                (state, checkout_id, order_id),
+                            )
+                    return redirect(url_for(".checkout", token=token), code=303)
+        return render_template("stream_licence.html", page="checkout", row=row, order=order,
+                               amount=PRICE, csrf=form_token(), error=error, mode=settings.mode)
+
+    @bp.post("/callback/<token>")
+    def callback(token):
+        settings = config()
+        order = load(token_id(token, "callback"), settings)
+        data = request.get_json(silent=True)
+        if isinstance(data, dict):
+            body = data.get("Body")
+            event = body.get("stkCallback") if isinstance(body, dict) else None
+            if (isinstance(event, dict) and order["checkout_id"]
+                    and event.get("CheckoutRequestID") == order["checkout_id"]):
+                reconcile(order, settings)
+        return {"ResultCode": 0, "ResultDesc": "Accepted"}
+
+    @bp.route("/claim/<token>", methods=["GET", "POST"])
+    def claim(token):
+        settings = config()
+        order_id = token_id(token, "claim", max_age=7 * 24 * 3600)
+        order = load(order_id, settings)
+        if order["state"] != "paid":
+            abort(404)
+        if order["claimed_at"]:
+            abort(410, "These terminal credentials have already been retrieved.")
+        row = find_assignment(order["stream_key"])
+        credentials = None
+        if request.method == "POST":
+            validate_form()
+            with db() as conn:
+                claimed = conn.execute(
+                    """UPDATE terminal_stream_licenses SET claimed_at=NOW()
+                       WHERE id=%s AND state='paid' AND claimed_at IS NULL RETURNING id""",
+                    (order_id,),
+                ).fetchone()
+                if not claimed:
+                    abort(410, "These terminal credentials have already been retrieved.")
+            credentials = [
+                (role, row[id_field], row[password_field]) if settings.mode == "production"
+                else (role, "SANDBOX", "DEMO ONLY") for role, id_field, password_field in ROLES
+            ]
+        return render_template("stream_licence.html", page="claim", row=row, credentials=credentials,
+                               csrf=form_token(), mode=settings.mode)
+
+    app.register_blueprint(bp)
+    app.jinja_env.globals.update(
+        terminal_licence_stream_key=stream_key,
+        terminal_licences_enabled=lambda: enabled(Daraja()),
+    )

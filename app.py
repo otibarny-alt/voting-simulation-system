@@ -10159,4 +10159,10 @@ def inject_report_branding():
 load_registered_tally_cache()
 refresh_registered_tallies_background()
 
+from terminal_licensing import register_terminal_licensing
+register_terminal_licensing(app, central_control_db, terminal_assignment_rows, repository_admin_logged_in, {
+ "host":SMTP_HOST,"port":SMTP_PORT,"sender":SMTP_FROM_EMAIL,"username":SMTP_USERNAME,
+ "password":SMTP_PASSWORD,"ssl":SMTP_USE_SSL,
+})
+
 if __name__=="__main__": app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")))

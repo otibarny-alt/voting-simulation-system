@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Polling-stream terminal licence</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <style>
+    body { background: #f4f6f8; }
+    main { max-width: 700px; margin: 2rem auto; padding: 1.5rem; background: white;
+           border: 1px solid #ddd; border-radius: 12px; }
+    h1 { line-height: 1.2; }
+    form { margin-top: 1.25rem; }
+    input { display: block; box-sizing: border-box; width: 100%; padding: .65rem; margin: .4rem 0 1rem; }
+    button { background: #111; color: white; border: 2px solid #ef7d00; border-radius: 7px;
+             font-weight: 700; padding: .6rem .9rem; cursor: pointer; }
+    .notice { padding: .7rem; background: #fff1c7; border-radius: 5px; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { padding: .45rem; text-align: left; border-bottom: 1px solid #ddd; overflow-wrap: anywhere; }
+    @media (max-width: 480px) { main { margin: 1rem .5rem; padding: 1rem; } }
+  </style>
+</head>
+<body>
+<main>
+  <h1>{% if page == 'invite' %}Create stream checkout link{% elif page == 'claim' %}Retrieve terminal credentials{% else %}Pay for a stream licence{% endif %}</h1>
+  {% if mode == 'sandbox' %}<p class="notice">M-PESA sandbox. This checkout issues sample credentials only.</p>{% endif %}
+  <h2>{{ row.stream }}</h2>
+  <p>{{ row.polling_station }}{% if row.polling_station_code %} ({{ row.polling_station_code }}){% endif %} · {{ row.ward }} · {{ row.constituency }} · {{ row.county }}</p>
+  {% if page != 'claim' %}
+    <p><strong>KES {{ '{:,}'.format(amount) }}</strong> for Entrance Verification, Voting, and ID-to-Serial Lookup for this stream.</p>
+  {% endif %}
+  {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+
+  {% if page == 'invite' %}
+    {% if link %}
+      <p>Share this checkout link with the authorized official. Credentials will be sent to the approved email after payment.</p>
+      <label>Checkout link<input value="{{ link }}" readonly></label>
+    {% else %}
+      <form method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="stream_key" value="{{ key }}">
+        <label>Approved official’s email<input type="email" name="email" maxlength="254" required></label>
+        <button type="submit">Create checkout link</button>
+      </form>
+    {% endif %}
+    <p><a href="{{ url_for('terminal_credentials_lookup', county=row.county, constituency=row.constituency, ward=row.ward, polling_station=row.polling_station) }}">Back to station credentials</a></p>
+  {% elif page == 'checkout' %}
+    {% if order.state in ['ready', 'failed'] %}
+      {% if order.state == 'failed' %}<p class="notice">Payment was unsuccessful. You can request a new prompt.</p>{% endif %}
+      <p>The credentials link will be sent to the email address approved by your administrator.</p>
+      <form method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label>M-PESA phone number<input type="tel" name="phone" maxlength="24" autocomplete="tel" placeholder="07xx xxx xxx" required></label>
+        <button type="submit" name="action" value="pay">Send KES 2,600 M-PESA prompt</button>
+      </form>
+    {% elif order.state == 'pending' or (order.state == 'paid' and not order.emailed_at) %}
+      <p class="notice">{% if order.state == 'pending' %}Check your phone for the M-PESA prompt. After approving it, check payment status here.{% else %}Payment confirmed. Your email is awaiting delivery. You can retry delivery here.{% endif %}</p>
+      <form method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" name="action" value="status">Check payment and email status</button>
+      </form>
+    {% elif order.state == 'paid' %}
+      <p class="notice">Payment confirmed. The credentials link was emailed to the approved address.</p>
+      <p>M-PESA checkout reference {{ order.checkout_id }}</p>
+    {% elif order.state == 'starting' %}
+      <p class="notice">Your M-PESA prompt is being requested. Reload this page shortly. If this message persists, contact the administrator with reference {{ order.id[:10] }}.</p>
+    {% else %}
+      <p class="notice">The payment request needs review. Contact the administrator with reference {{ order.id[:10] }} before attempting another payment.</p>
+    {% endif %}
+  {% elif credentials %}
+    <p class="notice">Save these credentials securely before leaving this page. The link can be used once.</p>
+    <table>
+      <thead><tr><th>Terminal</th><th>Login ID</th><th>Password</th></tr></thead>
+      <tbody>{% for role, id, password in credentials %}<tr><td>{{ role }}</td><td>{{ id }}</td><td>{{ password }}</td></tr>{% endfor %}</tbody>
+    </table>
+  {% else %}
+    <p>Retrieve and save the credentials for your assigned polling stream.</p>
+    <form method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit">Retrieve credentials</button>
+    </form>
+  {% endif %}
+</main>
+</body>
+</html>

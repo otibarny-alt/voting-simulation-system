@@ -282,6 +282,8 @@ def apply_membership_change(national_id, request_type, updates, request_id=None)
         "first_name": "first_name",
         "middle_name": "middle_name",
         "surname": "surname",
+        "gender": "gender",
+        "dob": "date_of_birth",
         "phone_no": "phone",
         "county": "county",
         "constituency": "constituency",
@@ -376,6 +378,54 @@ def existing_active_national_ids(national_ids, batch_size=5000):
                 found.update(str(row["national_id"] or "").strip()
                              for row in cur.fetchall())
     return found
+
+
+def existing_national_ids(national_ids, batch_size=5000):
+    """Return IDs represented by any master row, including deletion tombstones."""
+    ids = sorted({str(value or "").strip() for value in national_ids
+                  if str(value or "").strip()})
+    if not ids:
+        return set()
+    ensure_schema()
+    found = set()
+    with connect(statement_timeout_ms=120000) as conn:
+        with conn.cursor() as cur:
+            for start in range(0, len(ids), max(1, int(batch_size))):
+                batch = ids[start:start + max(1, int(batch_size))]
+                cur.execute("SELECT national_id FROM master_voters WHERE national_id=ANY(%s)", (batch,))
+                found.update(str(row["national_id"] or "").strip() for row in cur.fetchall())
+    return found
+
+
+def deactivate_voter(national_id):
+    """Soft-delete a voter and retain a tombstone that suppresses legacy copies."""
+    value = _digits(national_id)
+    if not value:
+        raise ValueError("The voter has no valid National ID.")
+    ensure_schema()
+    with connect(statement_timeout_ms=30000, lock_timeout_ms=5000) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""UPDATE master_voters SET active=FALSE,updated_at=NOW(),
+                           source_updated_at=NOW()::text
+                           WHERE national_id=%s RETURNING national_id""", (value,))
+            changed = bool(cur.fetchone())
+            if not changed:
+                cur.execute("""INSERT INTO master_voters
+                    (national_id,serial_no,full_name,source_submission_id,
+                     source_updated_at,active,updated_at)
+                    VALUES(%s,%s,'','admin-register-delete',NOW()::text,FALSE,NOW())""",
+                    (value, "DELETED-" + value))
+        conn.commit()
+    return True
+
+
+def inactive_national_ids():
+    """Return the small deletion-tombstone set used to suppress legacy rows."""
+    ensure_schema()
+    with connect(statement_timeout_ms=30000) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT national_id FROM master_voters WHERE NOT active")
+            return {str(row["national_id"] or "").strip() for row in cur.fetchall()}
 
 
 def _register_where(filters=None):
