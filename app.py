@@ -888,7 +888,9 @@ def candidate_portal_catalog(geo):
   returned_party=str(payload.get("party_code") or party_code).strip().upper() if isinstance(payload,dict) else party_code
   if returned_party!=party_code:
    raise RuntimeError("Candidate Portal returned candidates for the wrong party.")
-  rows=payload.get("results",[]) if isinstance(payload,dict) else []
+  if not isinstance(payload,dict) or not isinstance(payload.get("results"),list):
+   raise RuntimeError("Candidate Portal returned an invalid ballot catalogue.")
+  rows=payload["results"]
   catalog={k:[] for k,_,_ in ELECTIONS}
  position_aliases={
   "president":"president","presidential":"president",
@@ -946,12 +948,34 @@ def candidate_registration_lock(national_id):
   app.logger.warning("Candidate registration lock check failed for %s: %s",national_id,exc)
   return False,"Candidate Registration could not be checked. Membership changes are temporarily locked."
 
-def election_with_candidates(step,geo):
- e=cfg()[step]
+def electronic_ballot_contests(geo):
  catalog=candidate_portal_catalog(geo)
- e["candidates"]=catalog.get(e["key"],[])
- e["count"]=len(e["candidates"])
- return e
+ contests=[]
+ for election in cfg():
+  candidates=[candidate for candidate in catalog.get(election["key"],[])
+              if candidate.get("candidate_id") and candidate["candidate_id"]!="__SKIP__"]
+  if candidates:
+   contests.append({**election,"count":len(candidates),"candidates":candidates})
+ return contests
+
+
+def validate_ballot_choices(contests,choices):
+ """Resolve selections against the current ballot, returning the first missing contest."""
+ resolved={}
+ for step,election in enumerate(contests):
+  key=election["key"]
+  choice=choices.get(key)
+  candidate_id=choice.get("candidate_id") if isinstance(choice,dict) else None
+  selected=next((candidate for candidate in election["candidates"]
+                 if candidate["candidate_id"]==candidate_id),None)
+  if selected is None:
+   return resolved,step
+  resolved[key]=selected
+ return resolved,None
+
+
+def ballot_catalogue_unavailable():
+ return Response("Candidate data could not be loaded. Reload this page to retry.",status=503)
 
 def current_catalog_or_empty(geo):
  try:
@@ -2967,7 +2991,7 @@ def locked_stream_vote_count(lock):
 def stream_distinct_voter_count(ref):
  # A completed simulated ballot writes one row per election. Count distinct
  # voter sessions so a stream with zero actual participants cannot produce
- # or deposit an empty tally PDF. SKIP choices still count as participation.
+ # or deposit an empty tally PDF.
  if not ref:
   return 0
  station=str(ref.get("poll_station","") or "")
@@ -3192,16 +3216,15 @@ def central_stream_tally_rows(ref):
    else:
     cur.execute(f"""SELECT election,0 AS candidate,candidate_id,candidate_name,COUNT(*) AS votes
                     FROM simulation_dashboard_vote_events
-                    WHERE session_date=%s AND {normalized_match}
+                    WHERE session_date=%s AND {normalized_match} AND candidate_id IS DISTINCT FROM '__SKIP__'
                     GROUP BY election,candidate_id,candidate_name
                     ORDER BY election,candidate_name,candidate_id""",
                  (selected_date,*match_parameters))
     vote_rows=cur.fetchall()
     cur.execute(f"""SELECT election,MIN(poll_station) AS poll_station,MIN(stream) AS stream,
-                           COUNT(*) AS participation,
-                           COUNT(*) FILTER (WHERE candidate_id='__SKIP__') AS skipped
+                           COUNT(*) AS participation
                     FROM simulation_dashboard_vote_events
-                    WHERE session_date=%s AND {normalized_match}
+                    WHERE session_date=%s AND {normalized_match} AND candidate_id IS DISTINCT FROM '__SKIP__'
                     GROUP BY election ORDER BY election""",
                  (selected_date,*match_parameters))
     geo_rows=cur.fetchall()
@@ -3231,15 +3254,14 @@ def central_stream_tally_rows(ref):
     cur.execute(f"""SELECT election,0 AS candidate,candidate_id,MAX(candidate_name) AS candidate_name,
                            SUM(votes) AS votes
                     FROM simulation_certified_stream_tallies
-                    WHERE session_date=%s AND {normalized_match}
+                    WHERE session_date=%s AND {normalized_match} AND candidate_id IS DISTINCT FROM '__SKIP__'
                     GROUP BY election,candidate_id ORDER BY election,candidate_name,candidate_id""",
                 (selected_date,*match_parameters))
     vote_rows=cur.fetchall()
     cur.execute(f"""SELECT election,MIN(poll_station) AS poll_station,MIN(stream) AS stream,
-                           SUM(votes) AS participation,
-                           SUM(CASE WHEN candidate_id='__SKIP__' THEN votes ELSE 0 END) AS skipped
+                           SUM(votes) AS participation
                     FROM simulation_certified_stream_tallies
-                    WHERE session_date=%s AND {normalized_match}
+                    WHERE session_date=%s AND {normalized_match} AND candidate_id IS DISTINCT FROM '__SKIP__'
                     GROUP BY election ORDER BY election""",
                 (selected_date,*match_parameters))
     geo_rows=cur.fetchall()
@@ -3251,7 +3273,7 @@ def central_stream_tally_rows(ref):
   return [],[]
 
 def merge_paper_tally_rows(ref,vote_rows,geo_rows,session_date=None):
- """Combine electronic votes with paper votes and category-specific paper skips."""
+ """Read counted paper votes and reject a stream containing both voting methods."""
  if not DATABASE_URL:return vote_rows,geo_rows
  session_date=session_date or ref.get("session_date") or today_iso()
  try:
@@ -3274,30 +3296,6 @@ def merge_paper_tally_rows(ref,vote_rows,geo_rows,session_date=None):
       and (any(int(row.get("paper_votes") or 0)>0 for row in paper)
            or int((submission or {}).get("paper_voter_count") or 0)>0)):
    raise MixedVotingMethods("Tally blocked: electronic and paper votes exist for this stream. Ask the administrator to reconcile the records.")
-  paper_voter_count=(submission or {}).get("paper_voter_count") if hasattr(submission,"get") else None
-  if paper_voter_count is None:
-   paper_voter_count=authoritative_paper_voter_count(ref)
-   try:
-    with repository_db() as conn:
-     with conn.cursor() as cur:
-      cur.execute("""UPDATE simulation_paper_tally_submissions SET paper_voter_count=%s
-       WHERE session_date=%s AND county=%s AND constituency=%s AND ward=%s
-         AND poll_station=%s AND stream=%s AND paper_voter_count IS NULL""",
-       (paper_voter_count,session_date,ref.get("county") or "",ref.get("constituency") or "",
-        ref.get("ward") or "",ref.get("poll_station") or "",ref.get("stream") or ""))
-      # Retire any PDFs/certified rows produced by the older electronic-only
-      # skipped calculation. The corrected combined report is regenerated.
-      cur.execute("""DELETE FROM simulation_pdf_reports
-       WHERE session_date=%s AND poll_station=%s AND stream=%s""",
-       (session_date,ref.get("poll_station") or "",ref.get("stream") or ""))
-      cur.execute("""DELETE FROM simulation_certified_stream_tallies
-       WHERE session_date=%s AND poll_station=%s AND stream=%s""",
-       (session_date,ref.get("poll_station") or "",ref.get("stream") or ""))
-     conn.commit()
-    invalidate_repository_cache()
-   except Exception as exc:
-    app.logger.warning("Paper-voter count backfill deferred: %s",exc)
-  paper_voter_count=max(0,int(paper_voter_count or 0))
   votes={}
   for row in vote_rows:
    key=(str(row.get("election") or ""),str(row.get("candidate_id") or ""))
@@ -3313,16 +3311,9 @@ def merge_paper_tally_rows(ref,vote_rows,geo_rows,session_date=None):
   geo={str(row.get("election") or ""):dict(row) for row in geo_rows}
   for election,_title,_slots in ELECTIONS:
    total=int(paper_totals.get(election,0) or 0)
-   paper_skipped=max(0,paper_voter_count-total)
-   if paper_skipped:
-    skip_key=(election,"__SKIP__")
-    skip_item=votes.setdefault(skip_key,{"election":election,"candidate":0,
-     "candidate_id":"__SKIP__","candidate_name":"Skipped Category","votes":0})
-    skip_item["votes"]+=paper_skipped
    item=geo.setdefault(election,{"election":election,"poll_station":ref.get("poll_station") or "",
-     "stream":ref.get("stream") or "","participation":0,"skipped":0})
-   item["participation"]=int(item.get("participation") or 0)+paper_voter_count
-   item["skipped"]=int(item.get("skipped") or 0)+paper_skipped
+     "stream":ref.get("stream") or "","participation":0})
+   item["participation"]=int(item.get("participation") or 0)+total
   return list(votes.values()),list(geo.values())
  except MixedVotingMethods:
   raise
@@ -3931,7 +3922,7 @@ def paper_tally():
    if not error and paper_voter_limit>0 and sum(category_totals.values())<=0:
     error=(f"Paper Voting was selected by {paper_voter_limit:,} voter(s). "
            "Enter the counted paper votes before generating final reports. "
-           "A skipped category may remain zero, but the entire paper tally cannot be zero.")
+           "A category with no counted votes may remain zero, but the entire paper tally cannot be zero.")
    if not error:
     category_titles={key:title for key,title,_ in ELECTIONS}
     for election,total in category_totals.items():
@@ -4283,112 +4274,62 @@ def membership_self_photo(kind):
 @electronic_ballot_required
 def ballot(step):
  if "voter_id" not in session:return redirect(url_for("home"))
- structure=cfg()
- if step<0 or step>=len(structure):return redirect(url_for("review"))
- geo=session.get("geo",{})
  try:
-  e=election_with_candidates(step,geo)
+  contests=electronic_ballot_contests(session.get("geo",{}))
  except Exception:
-  e=structure[step]
-  return render_template(
-   "ballot.html",e=e,step=step,total=len(structure),
-   error="Candidate data could not be loaded from the Candidate Registration Portal. Check the portal connection and try again.",
-   selected=None
-  )
+  return ballot_catalogue_unavailable()
+ if not contests:return Response("No active candidates are available for this terminal.",status=409)
+ if step>=len(contests):return redirect(url_for("review"))
+ election=contests[step]
+ choices=dict(session.get("choices",{}))
  if request.method=="POST":
-  action=str(request.form.get("action","choose")).strip().lower()
-  choices=dict(session.get("choices",{}))
-
-  # SKIP must be processed even when this electoral area has no registered
-  # candidates. Previously the no-candidates GET render happened before the
-  # POST handler, so the final MCA skip could never advance to Review/Submit.
-  if action=="skip":
-   choices[e["key"]]={
-    "candidate_id":"__SKIP__",
-    "candidate_name":"SKIPPED",
-    "membership_no":"",
-    "slot":0,
-    "skipped":True
-   }
-   session["choices"]=choices
-   return redirect(url_for("ballot",step=step+1)) if step+1<len(structure) else redirect(url_for("review"))
-
-  selected_id=str(request.form.get("candidate","")).strip()
-  selected=next((x for x in e["candidates"] if x["candidate_id"]==selected_id),None)
+  selected_id=request.form.get("candidate","").strip()
+  valid_action=request.form.get("action","choose")=="choose"
+  selected=next((candidate for candidate in election["candidates"]
+                 if candidate["candidate_id"]==selected_id),None) if valid_action else None
   if not selected:
-   return render_template("ballot.html",e=e,step=step,total=len(structure),error="Choose one registered candidate or use the SKIP button.",selected=None)
-  choices[e["key"]]={
-   "candidate_id":selected["candidate_id"],
-   "candidate_name":selected["name"],
-   "membership_no":selected.get("membership_no",""),
-   "slot":selected["slot"],
-   "skipped":False
-  }
+   return render_template("ballot.html",e=election,step=step,total=len(contests),
+                          error="Choose one registered candidate before continuing.",selected=None),400
+  choices[election["key"]]={"candidate_id":selected["candidate_id"]}
   session["choices"]=choices
-  return redirect(url_for("ballot",step=step+1)) if step+1<len(structure) else redirect(url_for("review"))
+  if step+1<len(contests):return redirect(url_for("ballot",step=step+1))
+  return redirect(url_for("review"))
+ saved=choices.get(election["key"],{})
+ selected_id=saved.get("candidate_id") if isinstance(saved,dict) else None
+ return render_template("ballot.html",e=election,step=step,total=len(contests),selected=selected_id)
 
- if not e["candidates"]:
-  return render_template(
-   "ballot.html",e=e,step=step,total=len(structure),
-   error=f"No active {e['title']} candidates are registered for this electoral area.",
-   selected=None
-  )
-
- saved=session.get("choices",{}).get(e["key"],{})
- selected_id=saved.get("candidate_id") if isinstance(saved,dict) and not saved.get("skipped") else None
- return render_template("ballot.html",e=e,step=step,total=len(structure),selected=selected_id,
-                        previously_skipped=bool(isinstance(saved,dict) and saved.get("skipped")))
 
 @app.get("/review")
 @agent_access_required
 @electronic_ballot_required
 def review():
  if "voter_id" not in session:return redirect(url_for("home"))
- choices=session.get("choices",{})
  geo=session.get("geo",{})
- # Re-load the selected candidates so the review screen can show their photos
- # and other visual identity information.
  try:
-  catalog=candidate_portal_catalog(geo)
+  contests=electronic_ballot_contests(geo)
  except Exception:
-  catalog={k:[] for k,_,_ in ELECTIONS}
+  return ballot_catalogue_unavailable()
+ if not contests:return Response("No active candidates are available for this terminal.",status=409)
+ choices,missing=validate_ballot_choices(contests,session.get("choices",{}))
+ if missing is not None:return redirect(url_for("ballot",step=missing))
+ return render_template("review.html",elections=contests,choices=choices,geo=geo,
+                        voter_id=session["voter_id"],error=session.pop("cast_error",None))
 
- review_choices={}
- for e in cfg():
-  picked=choices.get(e["key"])
-  if not isinstance(picked,dict):
-   continue
-  item=dict(picked)
-  if picked.get("skipped") or picked.get("candidate_id")=="__SKIP__":
-   item["skipped"]=True
-   item["photo_url"]=None
-  else:
-   current=next(
-    (c for c in catalog.get(e["key"],[]) if c.get("candidate_id")==picked.get("candidate_id")),
-    None
-   )
-   if current:
-    item["photo_url"]=current.get("photo_url")
-   item["skipped"]=False
-  review_choices[e["key"]]=item
-
- return render_template(
-  "review.html",
-  elections=cfg(),
-  choices=review_choices,
-  geo=geo,
-  voter_id=session.get("voter_id",""),
-  error=session.pop("cast_error",None)
- )
 
 @app.post("/cast")
 @agent_access_required
 @electronic_ballot_required
 def cast():
  if "voter_id" not in session:return redirect(url_for("home"))
- choices=session.get("choices",{})
- if len(choices)!=len(ELECTIONS):return redirect(url_for("review"))
- c=con(); voter=session["voter_id"]; geo=session["geo"]
+ geo=session["geo"]
+ try:
+  contests=electronic_ballot_contests(geo)
+ except Exception:
+  return ballot_catalogue_unavailable()
+ if not contests:return Response("No active candidates are available for this terminal.",status=409)
+ choices,missing=validate_ballot_choices(contests,session.get("choices",{}))
+ if missing is not None:return redirect(url_for("ballot",step=missing))
+ c=con(); voter=session["voter_id"]
  existing=c.execute("SELECT poll_station, stream FROM demo_votes WHERE voter_session=? LIMIT 1",(voter,)).fetchone()
  if existing:
   c.close()
@@ -4396,19 +4337,17 @@ def cast():
   return render_template("verify.html",error=already_voted_message(voter,existing["poll_station"],existing["stream"]))
  prepared=[]; session_date=geo.get("session_date") or today_iso(); recorded_at=kenya_now().isoformat(timespec="seconds")
  try:
-  for e in cfg():
-   picked=choices.get(e["key"])
-   if not isinstance(picked,dict) or not picked.get("candidate_id"):
-    raise ValueError("All five nomination categories must be completed before saving.")
+  for e in contests:
+   picked=choices[e["key"]]
    event_id=secrets.token_hex(24)
-   row=(event_id,session_date,e["key"],picked.get("candidate_id",""),picked.get("candidate_name",""),
+   row=(event_id,session_date,e["key"],picked.get("candidate_id",""),picked["name"],
         geo["county"],geo["constituency"],geo["ward"],geo["poll_station"],geo["stream"],recorded_at)
    prepared.append(row)
    c.execute("""INSERT INTO demo_votes(
     voter_session,election,candidate,candidate_id,candidate_name,county,constituency,ward,poll_station,stream,
     dashboard_event_id,dashboard_mirrored,session_date
    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-    (voter,e["key"],picked.get("slot",0),picked.get("candidate_id",""),picked.get("candidate_name",""),
+    (voter,e["key"],picked.get("slot",0),picked.get("candidate_id",""),picked["name"],
      geo["county"],geo["constituency"],geo["ward"],geo["poll_station"],geo["stream"],event_id,0,session_date))
 
   # The anonymous result events and identifiable already-voted marker commit in
@@ -4446,7 +4385,7 @@ def cast():
   try:c.rollback()
   except Exception:pass
   app.logger.error("Ballot transaction rejected for %s: %s",voter,exc)
-  session["cast_error"]="BALLOT NOT SAVED: the central tally database did not confirm all five selections together. No partial ballot was accepted by this attempt. Please retry Save Simulated Ballot Set. " + str(exc)
+  session["cast_error"]="BALLOT NOT SAVED: the central tally database did not confirm all required selections together. No partial ballot was accepted by this attempt. Please retry Save Simulated Ballot Set. " + str(exc)
   return redirect(url_for("review"))
  finally:
   c.close()
@@ -4708,16 +4647,6 @@ def _persistent_dashboard_snapshot(election):
       """,(session_date,list(aliases),session_date,list(aliases)))
       rows=cur.fetchall()
 
-    # Paper tally rows contain candidate votes only. Add the paper voters who
-    # skipped this category as an explicit __SKIP__ aggregate so every results
-    # dashboard reconciles candidate votes + skips to total participants.
-    cur.execute("""SELECT county,constituency,ward,poll_station,stream,
-                          category_totals,paper_voter_count
-                   FROM simulation_paper_tally_submissions
-                   WHERE session_date=%s AND paper_voter_count IS NOT NULL""",
-                (session_date,))
-    paper_submissions=cur.fetchall()
-
     cur.execute("""
      SELECT session_date,county,constituency,ward,poll_station,stream,locked_at,released_at,closed_at
      FROM simulation_terminal_locks
@@ -4725,23 +4654,6 @@ def _persistent_dashboard_snapshot(election):
      ORDER BY COALESCE(closed_at,locked_at) DESC
     """,(session_date,))
     locks=cur.fetchall()
-  for submission in paper_submissions:
-   totals=submission.get("category_totals") or {}
-   if isinstance(totals,str):
-    try:totals=json.loads(totals)
-    except (TypeError,ValueError):totals={}
-   paper_voters=max(0,int(submission.get("paper_voter_count") or 0))
-   paper_cast=max(0,int((totals if isinstance(totals,dict) else {}).get(election,0) or 0))
-   paper_skipped=max(0,paper_voters-paper_cast)
-   if paper_skipped:
-    rows.append({
-     "county":submission.get("county") or "",
-     "constituency":submission.get("constituency") or "",
-     "ward":submission.get("ward") or "",
-     "poll_station":submission.get("poll_station") or "",
-     "stream":submission.get("stream") or "",
-     "candidate_id":"__SKIP__","candidate_name":"Skipped Category","n":paper_skipped
-    })
   return rows,locks
  except Exception as exc:
   app.logger.warning("%s persistent dashboard read failed; using local fallback: %s", election, exc)
@@ -4930,7 +4842,6 @@ def _build_woman_rep_dashboard_payload():
  streams={}
  candidate_totals={}
  candidate_counties={}
- skipped_total=0
  participants_total=0
 
  for r in rows:
@@ -4954,17 +4865,14 @@ def _build_woman_rep_dashboard_payload():
   })
   cid=(r["candidate_id"] or "").strip()
   n=int(r["n"] or 0)
-  if cid=="__SKIP__":
-   item["skipped"]+=n
-   skipped_total+=n
-  else:
-   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
-   item["candidate_names"][cid]=(r["candidate_name"] or cid)
-   item["candidate_counties"][cid]=county
-   item["candidate_selections"]+=n
-   candidate_totals[cid]=candidate_totals.get(cid,0)+n
-   if county:
-    candidate_counties[cid]=county
+  if cid=="__SKIP__":continue
+  item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
+  item["candidate_names"][cid]=(r["candidate_name"] or cid)
+  item["candidate_counties"][cid]=county
+  item["candidate_selections"]+=n
+  candidate_totals[cid]=candidate_totals.get(cid,0)+n
+  if county:
+   candidate_counties[cid]=county
   item["participants"]+=n
   participants_total+=n
 
@@ -5013,7 +4921,7 @@ def _build_woman_rep_dashboard_payload():
   "totals":{
    "registered_voters":authoritative_registered_total(),
    "candidate_selections":sum(candidate_totals.values()),
-   "skipped":skipped_total,
+   "skipped":0,
    "participants":participants_total
   }
  }
@@ -5093,7 +5001,6 @@ def api_dashboard_president():
 
  streams={}
  candidate_totals={}
- skipped_total=0
  participants_total=0
 
  for r in rows:
@@ -5116,14 +5023,11 @@ def api_dashboard_president():
   })
   cid=(r["candidate_id"] or "").strip()
   n=int(r["n"] or 0)
-  if cid=="__SKIP__":
-   item["skipped"]+=n
-   skipped_total+=n
-  else:
-   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
-   item["candidate_names"][cid]=(r["candidate_name"] or cid)
-   item["candidate_selections"]+=n
-   candidate_totals[cid]=candidate_totals.get(cid,0)+n
+  if cid=="__SKIP__":continue
+  item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
+  item["candidate_names"][cid]=(r["candidate_name"] or cid)
+  item["candidate_selections"]+=n
+  candidate_totals[cid]=candidate_totals.get(cid,0)+n
   item["participants"]+=n
   participants_total+=n
 
@@ -5183,7 +5087,7 @@ def api_dashboard_president():
   "totals":{
    "registered_voters":authoritative_registered_total(),
    "candidate_selections":sum(candidate_totals.values()),
-   "skipped":skipped_total,
+   "skipped":0,
    "participants":participants_total
   }
  }
@@ -5247,7 +5151,6 @@ def api_dashboard_governor():
 
  streams={}
  candidate_totals={}
- skipped_total=0
  participants_total=0
 
  for r in rows:
@@ -5270,14 +5173,11 @@ def api_dashboard_governor():
   })
   cid=(r["candidate_id"] or "").strip()
   n=int(r["n"] or 0)
-  if cid=="__SKIP__":
-   item["skipped"]+=n
-   skipped_total+=n
-  else:
-   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
-   item["candidate_names"][cid]=(r["candidate_name"] or cid)
-   item["candidate_selections"]+=n
-   candidate_totals[cid]=candidate_totals.get(cid,0)+n
+  if cid=="__SKIP__":continue
+  item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
+  item["candidate_names"][cid]=(r["candidate_name"] or cid)
+  item["candidate_selections"]+=n
+  candidate_totals[cid]=candidate_totals.get(cid,0)+n
   item["participants"]+=n
   participants_total+=n
 
@@ -5340,7 +5240,7 @@ def api_dashboard_governor():
   "totals":{
    "registered_voters":authoritative_registered_total(),
    "candidate_selections":sum(candidate_totals.values()),
-   "skipped":skipped_total,
+   "skipped":0,
    "participants":participants_total
   }
  }
@@ -5406,7 +5306,6 @@ def api_dashboard_senator():
 
  streams={}
  candidate_totals={}
- skipped_total=0
  participants_total=0
 
  for r in rows:
@@ -5429,14 +5328,11 @@ def api_dashboard_senator():
   })
   cid=(r["candidate_id"] or "").strip()
   n=int(r["n"] or 0)
-  if cid=="__SKIP__":
-   item["skipped"]+=n
-   skipped_total+=n
-  else:
-   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
-   item["candidate_names"][cid]=(r["candidate_name"] or cid)
-   item["candidate_selections"]+=n
-   candidate_totals[cid]=candidate_totals.get(cid,0)+n
+  if cid=="__SKIP__":continue
+  item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
+  item["candidate_names"][cid]=(r["candidate_name"] or cid)
+  item["candidate_selections"]+=n
+  candidate_totals[cid]=candidate_totals.get(cid,0)+n
   item["participants"]+=n
   participants_total+=n
 
@@ -5499,7 +5395,7 @@ def api_dashboard_senator():
   "totals":{
    "registered_voters":authoritative_registered_total(),
    "candidate_selections":sum(candidate_totals.values()),
-   "skipped":skipped_total,
+   "skipped":0,
    "participants":participants_total
   }
  }
@@ -5546,7 +5442,6 @@ def _build_mna_dashboard_payload():
  candidate_totals={}
  candidate_counties={}
  candidate_constituencies={}
- skipped_total=0
  participants_total=0
  for r in rows:
   stream_name=(r["stream"] or "").strip()
@@ -5563,18 +5458,15 @@ def _build_mna_dashboard_payload():
   })
   cid=(r["candidate_id"] or "").strip()
   n=int(r["n"] or 0)
-  if cid=="__SKIP__":
-   item["skipped"]+=n
-   skipped_total+=n
-  else:
-   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
-   item["candidate_names"][cid]=(r["candidate_name"] or cid)
-   item["candidate_counties"][cid]=county
-   item["candidate_constituencies"][cid]=constituency
-   item["candidate_selections"]+=n
-   candidate_totals[cid]=candidate_totals.get(cid,0)+n
-   if county: candidate_counties[cid]=county
-   if constituency: candidate_constituencies[cid]=constituency
+  if cid=="__SKIP__":continue
+  item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
+  item["candidate_names"][cid]=(r["candidate_name"] or cid)
+  item["candidate_counties"][cid]=county
+  item["candidate_constituencies"][cid]=constituency
+  item["candidate_selections"]+=n
+  candidate_totals[cid]=candidate_totals.get(cid,0)+n
+  if county: candidate_counties[cid]=county
+  if constituency: candidate_constituencies[cid]=constituency
   item["participants"]+=n
   participants_total+=n
 
@@ -5609,7 +5501,7 @@ def _build_mna_dashboard_payload():
   "source":"training_simulation","simulation_only":True,"election":"mna",
   **dashboard_registered_metadata(),
   "candidates":candidates,"streams":list(streams.values()),
-  "totals":{"registered_voters":authoritative_registered_total(),"candidate_selections":sum(candidate_totals.values()),"skipped":skipped_total,"participants":participants_total}
+  "totals":{"registered_voters":authoritative_registered_total(),"candidate_selections":sum(candidate_totals.values()),"skipped":0,"participants":participants_total}
  }
 
 
@@ -5664,7 +5556,7 @@ def _build_mca_dashboard_payload():
   c.close()
 
  streams={};candidate_totals={};candidate_counties={};candidate_constituencies={};candidate_wards={}
- skipped_total=0;participants_total=0
+ participants_total=0
  for r in rows:
   stream_name=(r["stream"] or "").strip()
   if not stream_name: continue
@@ -5678,19 +5570,17 @@ def _build_mca_dashboard_payload():
    "candidate_selections":0,"skipped":0,"participants":0
   })
   cid=(r["candidate_id"] or "").strip();n=int(r["n"] or 0)
-  if cid=="__SKIP__":
-   item["skipped"]+=n;skipped_total+=n
-  else:
-   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
-   item["candidate_names"][cid]=(r["candidate_name"] or cid)
-   item["candidate_counties"][cid]=county
-   item["candidate_constituencies"][cid]=constituency
-   item["candidate_wards"][cid]=ward
-   item["candidate_selections"]+=n
-   candidate_totals[cid]=candidate_totals.get(cid,0)+n
-   if county:candidate_counties[cid]=county
-   if constituency:candidate_constituencies[cid]=constituency
-   if ward:candidate_wards[cid]=ward
+  if cid=="__SKIP__":continue
+  item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
+  item["candidate_names"][cid]=(r["candidate_name"] or cid)
+  item["candidate_counties"][cid]=county
+  item["candidate_constituencies"][cid]=constituency
+  item["candidate_wards"][cid]=ward
+  item["candidate_selections"]+=n
+  candidate_totals[cid]=candidate_totals.get(cid,0)+n
+  if county:candidate_counties[cid]=county
+  if constituency:candidate_constituencies[cid]=constituency
+  if ward:candidate_wards[cid]=ward
   item["participants"]+=n;participants_total+=n
 
  session_map={}
@@ -5710,7 +5600,7 @@ def _build_mca_dashboard_payload():
  for item in streams.values():names.update(item.get("candidate_names",{}))
  event_geo={cid:{"county":candidate_counties.get(cid,""),"constituency":candidate_constituencies.get(cid,""),"ward":candidate_wards.get(cid,"")} for cid in set(names) | set(candidate_totals)}
  candidates=dashboard_candidate_catalog("mca",candidate_totals,names,event_geo)
- return {"source":"training_simulation","simulation_only":True,"election":"mca",**dashboard_registered_metadata(),"candidates":candidates,"streams":list(streams.values()),"totals":{"registered_voters":authoritative_registered_total(),"candidate_selections":sum(candidate_totals.values()),"skipped":skipped_total,"participants":participants_total}}
+ return {"source":"training_simulation","simulation_only":True,"election":"mca",**dashboard_registered_metadata(),"candidates":candidates,"streams":list(streams.values()),"totals":{"registered_voters":authoritative_registered_total(),"candidate_selections":sum(candidate_totals.values()),"skipped":0,"participants":participants_total}}
 
 
 @app.get("/api/dashboard/mca")
@@ -5813,14 +5703,13 @@ def tallies():
  c=con()
  vote_rows=c.execute("""SELECT election,candidate,candidate_id,candidate_name,COUNT(*) votes
  FROM demo_votes
- WHERE poll_station=? AND stream=?
+ WHERE poll_station=? AND stream=? AND candidate_id IS NOT '__SKIP__'
  GROUP BY election,candidate,candidate_id,candidate_name
  ORDER BY election,candidate_name,candidate""",(report_poll_station,report_stream)).fetchall()
  geo_rows=c.execute("""SELECT election,poll_station,stream,
- COUNT(DISTINCT voter_session) participation,
- COUNT(DISTINCT CASE WHEN candidate_id='__SKIP__' THEN voter_session END) skipped
+ COUNT(DISTINCT voter_session) participation
  FROM demo_votes
- WHERE poll_station=? AND stream=?
+ WHERE poll_station=? AND stream=? AND candidate_id IS NOT '__SKIP__'
  GROUP BY election,poll_station,stream
  ORDER BY election,poll_station,stream""",(report_poll_station,report_stream)).fetchall()
  c.close()
@@ -5909,31 +5798,26 @@ def tallies():
    cand["percentage"]=(100.0*int(cand.get("votes",0) or 0)/category_candidate_votes) if category_candidate_votes else 0.0
    previous_votes=cand["votes"]
 
-  stream_summary=[]; station_acc={}; election_cast=0; election_skipped=0; election_participation=0
+  stream_summary=[]; station_acc={}; election_cast=0; election_participation=0
   stream_registered_total=authoritative_registered
   for r in geo_by_election.get(e["key"],[]):
    sk=norm_key(r["stream"]); pk=norm_key(r["poll_station"]) or stream_to_station.get(sk,"")
    participation=int(r["participation"] or 0)
-   skipped=int(r["skipped"] or 0)
-   cast=max(0,participation-skipped)
+   cast=participation
    registered=authoritative_registered
    election_cast+=cast
-   election_skipped+=skipped
    election_participation+=participation
    stream_summary.append({
     "name":stream_labels.get(sk,(r["stream"] or "").replace("_"," ").title()),
     "votes_cast":cast,
-    "skipped":skipped,
     "participation":participation,
     "registered":registered,
-    "not_cast":max(0,registered-participation)
    })
    st=station_acc.setdefault(pk,{
     "name":station_labels.get(pk,(r["poll_station"] or "").replace("_"," ").title()),
-    "votes_cast":0,"skipped":0,"participation":0,"registered":0
+    "votes_cast":0,"participation":0,"registered":0
    })
    st["votes_cast"]+=cast
-   st["skipped"]+=skipped
    st["participation"]+=participation
 
   # This certificate is for one active stream. Its electorate is identical for
@@ -5942,42 +5826,33 @@ def tallies():
    sk=norm_key(report_stream)
    stream_summary.append({
     "name":stream_labels.get(sk,report_stream.replace("_"," ").title()),
-    "votes_cast":0,"skipped":0,"participation":0,
-    "registered":authoritative_registered,"not_cast":authoritative_registered
+    "votes_cast":0,"participation":0,
+    "registered":authoritative_registered
    })
   if not station_acc:
    pk=norm_key(report_poll_station)
    station_acc[pk]={
     "name":report_poll_station.replace("_"," ").title(),
-    "votes_cast":0,"skipped":0,"participation":0,"registered":authoritative_registered
+    "votes_cast":0,"participation":0,"registered":authoritative_registered
    }
 
   for pk,st in station_acc.items():
    st["streams_count"]=1
    st["registered"]=authoritative_registered
-   st["not_cast"]=max(0,st["registered"]-st["participation"])
 
   station_summary=sorted(station_acc.values(),key=lambda x:x["name"])
   stream_summary.sort(key=lambda x:x["name"])
   station_registered_total=sum(x["registered"] for x in station_summary)
 
   paper_cast=max(0,int(paper_category_totals.get(e["key"],0) or 0))
-  paper_skipped=max(0,int(paper_voter_limit or 0)-paper_cast)
   electronic_cast=max(0,election_cast-paper_cast)
-  electronic_skipped=max(0,election_skipped-paper_skipped)
-  skip_rate=(100.0*election_skipped/stream_registered_total) if stream_registered_total else 0.0
   tally_sections.append({"key":e["key"],"title":e["title"],"candidates":candidates,
    "electronic_votes_cast":electronic_cast,
-   "electronic_votes_skipped":electronic_skipped,
    "paper_votes_cast":paper_cast,
-   "paper_votes_skipped":paper_skipped,
    "total_votes_cast":election_cast,
-   "total_skipped":election_skipped,
    "total_participation":election_participation,
-   "skip_rate":skip_rate,
    "stream_registered_total":stream_registered_total,
    "station_registered_total":station_registered_total,
-   "total_not_cast":max(0,stream_registered_total-election_participation),
    "streams":stream_summary,"stations":station_summary})
 
  return render_template("tallies.html",sections=tally_sections)
@@ -6295,7 +6170,7 @@ def certify_stream_tally(ref,election):
     "candidate_id":r.get("candidate_id") or "",
     "candidate_name":r.get("candidate_name") or "",
     "n":int(r.get("votes") or 0)
-   } for r in recovered if str(r.get("election") or "").lower() in aliases]
+   } for r in recovered if str(r.get("election") or "").lower() in aliases and r.get("candidate_id")!="__SKIP__"]
   except MixedVotingMethods:
    raise
   except Exception as exc:
@@ -6307,7 +6182,7 @@ def certify_stream_tally(ref,election):
    rows=c.execute(f"""
     SELECT candidate_id,candidate_name,COUNT(*) AS n
     FROM demo_votes
-    WHERE session_date=? AND LOWER(election) IN ({marks})
+    WHERE session_date=? AND LOWER(election) IN ({marks}) AND candidate_id IS NOT '__SKIP__'
       AND county=? AND constituency=? AND ward=? AND poll_station=? AND stream=?
     GROUP BY candidate_id,candidate_name
    """,(session_date,*aliases,ref.get('county',''),ref.get('constituency',''),
