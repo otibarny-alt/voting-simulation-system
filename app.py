@@ -249,6 +249,9 @@ def current_agent_access():
     data=None
  if not isinstance(data,dict) or not data.get("agent_id") or not data.get("poll_station") or not data.get("stream"):
   return None
+ if data.get("election_id")!=ELECTION_ID:
+  session.pop("voting_agent",None)
+  return None
  if time.time()-float(data.get("authenticated_at") or 0) > AGENT_SESSION_HOURS*3600:
   session.pop("voting_agent",None)
   return None
@@ -313,6 +316,30 @@ def pulse_terminal_lease(action="active"):
  except requests.RequestException:
   app.logger.warning("Voting terminal lease pulse failed",exc_info=True)
   return None
+
+
+STATION_VOTING_METHODS = {"electronic", "paper"}
+
+
+def electronic_ballot_required(fn):
+ @wraps(fn)
+ def wrapped(*args,**kwargs):
+  method=(current_agent_access() or {}).get("voting_method")
+  if method=="paper":
+   return Response("PAPER VOTING ONLY. Issue paper ballots after entrance verification.",status=409)
+  if method!="electronic":
+   return Response("Station voting method is missing. Reset and pair the terminals again.",status=409)
+  return fn(*args,**kwargs)
+ return wrapped
+
+
+class MixedVotingMethods(Exception):
+ pass
+
+
+@app.errorhandler(MixedVotingMethods)
+def mixed_voting_methods(exc):
+ return Response(str(exc),status=409,mimetype="text/plain")
 
 
 def agent_access_required(fn):
@@ -614,6 +641,8 @@ def agent_access():
  required=("agent_id","nonce","county","constituency","ward","poll_station","stream","terminal_role","terminal_session_token")
  if not isinstance(payload,dict) or any(not str(payload.get(k) or "").strip() for k in required):
   return Response("This Voting Terminal access link is incomplete. Confirm the station and stream credentials in county_main.csv.",status=403)
+ if payload.get("election_id")!=ELECTION_ID or payload.get("voting_method") not in STATION_VOTING_METHODS:
+  return Response("Select a station voting method when pairing the terminals.",status=409)
  if payload.get("terminal_role")!="voting":
   return Response("Voting access denied: this handoff was not issued to a Voting Terminal.",status=403)
  try:
@@ -632,7 +661,7 @@ def agent_access():
  if not accepted:
   return Response("This Voting Terminal access link has already been used. Return to the Voting Terminal login and try again.",status=403)
  session["voting_agent"]={k:str(payload.get(k) or "").strip() for k in (
-  "agent_id","agent_name","terminal_role","terminal_session_token","county","constituency","ward","poll_station","poll_station_code","stream"
+  "agent_id","agent_name","terminal_role","terminal_session_token","county","constituency","ward","poll_station","poll_station_code","stream","voting_method","election_id"
  )}
  session["voting_agent"]["authenticated_at"]=time.time()
  session.permanent=True
@@ -720,7 +749,7 @@ def stream_finalization_status():
   init_terminal_lock_db()
   with central_control_db() as conn:
    with conn.cursor() as cur:
-    cur.execute("""SELECT session_date,closed_at FROM simulation_terminal_locks
+    cur.execute("""SELECT session_date,closed_at,released_at FROM simulation_terminal_locks
                    WHERE poll_station=%s AND stream=%s
                    ORDER BY session_date DESC,locked_at DESC LIMIT 1""",
                 (poll_station,stream))
@@ -739,7 +768,7 @@ def stream_finalization_status():
      reports_generated=int((report_row or {}).get("n") or 0)
   return jsonify({
    "ok":True,"poll_station":poll_station,"stream":stream,
-   "closed":closed,"finalized":closed,"closed_at":str(row.get("closed_at") or "") if row else "",
+   "opened":bool(row and not closed and not row.get("released_at")),"closed":closed,"finalized":closed,"closed_at":str(row.get("closed_at") or "") if row else "",
    "reports_generated":reports_generated
   })
  except Exception as exc:
@@ -1730,9 +1759,16 @@ def admin_reopen_global_stream(lock_data):
  """
  if not DATABASE_URL or not lock_data:
   return False
- init_terminal_lock_db()
+ init_terminal_lock_db();init_repository_db()
  with central_control_db() as conn:
   with conn.cursor() as cur:
+   key=(lock_data["session_date"],lock_data["poll_station"],lock_data["stream"])
+   cur.execute("""SELECT 1 FROM simulation_terminal_locks
+                  WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",key)
+   cur.execute("""SELECT 1 FROM simulation_paper_tally_submissions
+                  WHERE session_date=%s AND poll_station=%s AND stream=%s LIMIT 1""",key)
+   if cur.fetchone():
+    raise ValueError("A stream cannot reopen after its paper tally has been submitted and locked.")
    cur.execute("""
     UPDATE simulation_terminal_locks
     SET released_at=NULL, closed_at=NULL
@@ -2957,6 +2993,8 @@ def stream_distinct_voter_count(ref):
   try:
    _votes,participation_rows=central_stream_tally_rows(ref)
    central_count=max((int(r.get("participation") or 0) for r in participation_rows),default=0)
+  except MixedVotingMethods:
+   raise
   except Exception as exc:
    app.logger.warning("Could not read preserved central votes for %s / %s: %s",station,stream,exc)
  paper_count=paper_stream_participant_count(ref)
@@ -3119,6 +3157,11 @@ def central_stream_tally_rows(ref):
  stream_key=re.sub(r'[^a-z0-9]+','',stream.lower())
  normalized_match="""regexp_replace(lower(poll_station),'[^a-z0-9]+','','g')=%s
                      AND regexp_replace(lower(stream),'[^a-z0-9]+','','g')=%s"""
+ match_parameters=(station_key,stream_key)
+ geography=tuple(ref.get(field) or "" for field in ("county","constituency","ward"))
+ if all(geography):
+  normalized_match+=" AND county=%s AND constituency=%s AND ward=%s"
+  match_parameters+=geography
  init_dashboard_db();init_repository_db()
  with central_control_db() as conn:
   with conn.cursor() as cur:
@@ -3128,38 +3171,21 @@ def central_stream_tally_rows(ref):
    legacy=None
    cur.execute(f"""SELECT session_date FROM simulation_dashboard_vote_events
                    WHERE session_date=%s AND {normalized_match}
-                   LIMIT 1""",(requested_date,station_key,stream_key))
+                   LIMIT 1""",(requested_date,*match_parameters))
    match=cur.fetchone()
    selected_date=match.get("session_date") if match else None
    if not selected_date:
     cur.execute(f"""SELECT session_date FROM simulation_dashboard_vote_events
                     WHERE {normalized_match}
-                    ORDER BY session_date DESC LIMIT 1""",(station_key,stream_key))
+                    ORDER BY session_date DESC LIMIT 1""",match_parameters)
     match=cur.fetchone()
     selected_date=match.get("session_date") if match else None
     if selected_date:
      app.logger.warning("Recovered legacy stream events for %s / %s from session %s instead of %s",station,stream,selected_date,requested_date)
    if not selected_date:
-    # Older deployments sometimes stored a station label beside a stream key,
-    # or vice versa. A stream key is unique within the training hierarchy, so
-    # resolve the actual stored pair when either normalized identifier agrees.
-    cur.execute("""SELECT session_date,poll_station,stream,COUNT(*) AS event_count
-                   FROM simulation_dashboard_vote_events
-                   WHERE regexp_replace(lower(poll_station),'[^a-z0-9]+','','g')=%s
-                      OR regexp_replace(lower(stream),'[^a-z0-9]+','','g')=%s
-                   GROUP BY session_date,poll_station,stream
-                   ORDER BY (session_date=%s) DESC,event_count DESC,session_date DESC
-                   LIMIT 1""",(station_key,stream_key,requested_date))
-    legacy=cur.fetchone()
-   if legacy:
-     selected_date=legacy.get("session_date")
-     station_key=re.sub(r'[^a-z0-9]+','',str(legacy.get("poll_station") or "").lower())
-     stream_key=re.sub(r'[^a-z0-9]+','',str(legacy.get("stream") or "").lower())
-     app.logger.warning("Resolved reopened stream %s / %s to stored keys %s / %s",station,stream,legacy.get("poll_station"),legacy.get("stream"))
-   if not selected_date:
     cur.execute(f"""SELECT session_date FROM simulation_paper_vote_tallies
                     WHERE session_date=%s AND {normalized_match} LIMIT 1""",
-                (requested_date,station_key,stream_key))
+                (requested_date,*match_parameters))
     paper_date=cur.fetchone();selected_date=paper_date.get("session_date") if paper_date else None
    if not selected_date:
     vote_rows=[]; geo_rows=[]
@@ -3169,7 +3195,7 @@ def central_stream_tally_rows(ref):
                     WHERE session_date=%s AND {normalized_match}
                     GROUP BY election,candidate_id,candidate_name
                     ORDER BY election,candidate_name,candidate_id""",
-                 (selected_date,station_key,stream_key))
+                 (selected_date,*match_parameters))
     vote_rows=cur.fetchall()
     cur.execute(f"""SELECT election,MIN(poll_station) AS poll_station,MIN(stream) AS stream,
                            COUNT(*) AS participation,
@@ -3177,7 +3203,7 @@ def central_stream_tally_rows(ref):
                     FROM simulation_dashboard_vote_events
                     WHERE session_date=%s AND {normalized_match}
                     GROUP BY election ORDER BY election""",
-                 (selected_date,station_key,stream_key))
+                 (selected_date,*match_parameters))
     geo_rows=cur.fetchall()
 
  # Reports closed by older builds may already have certified machine-readable
@@ -3191,28 +3217,15 @@ def central_stream_tally_rows(ref):
    with conn.cursor() as cur:
     cur.execute(f"""SELECT session_date FROM simulation_certified_stream_tallies
                     WHERE session_date=%s AND {normalized_match}
-                    LIMIT 1""",(requested_date,station_key,stream_key))
+                    LIMIT 1""",(requested_date,*match_parameters))
     match=cur.fetchone()
     selected_date=match.get("session_date") if match else None
     if not selected_date:
      cur.execute(f"""SELECT session_date FROM simulation_certified_stream_tallies
                      WHERE {normalized_match}
-                     ORDER BY session_date DESC LIMIT 1""",(station_key,stream_key))
+                     ORDER BY session_date DESC LIMIT 1""",match_parameters)
      match=cur.fetchone()
      selected_date=match.get("session_date") if match else None
-    if not selected_date:
-     cur.execute("""SELECT session_date,poll_station,stream,SUM(votes) AS vote_count
-                    FROM simulation_certified_stream_tallies
-                    WHERE regexp_replace(lower(poll_station),'[^a-z0-9]+','','g')=%s
-                       OR regexp_replace(lower(stream),'[^a-z0-9]+','','g')=%s
-                    GROUP BY session_date,poll_station,stream
-                    ORDER BY (session_date=%s) DESC,vote_count DESC,session_date DESC
-                    LIMIT 1""",(station_key,stream_key,requested_date))
-     legacy=cur.fetchone()
-     if legacy:
-      selected_date=legacy.get("session_date")
-      station_key=re.sub(r'[^a-z0-9]+','',str(legacy.get("poll_station") or "").lower())
-      stream_key=re.sub(r'[^a-z0-9]+','',str(legacy.get("stream") or "").lower())
     if not selected_date:
      return [],[]
     cur.execute(f"""SELECT election,0 AS candidate,candidate_id,MAX(candidate_name) AS candidate_name,
@@ -3220,7 +3233,7 @@ def central_stream_tally_rows(ref):
                     FROM simulation_certified_stream_tallies
                     WHERE session_date=%s AND {normalized_match}
                     GROUP BY election,candidate_id ORDER BY election,candidate_name,candidate_id""",
-                (selected_date,station_key,stream_key))
+                (selected_date,*match_parameters))
     vote_rows=cur.fetchall()
     cur.execute(f"""SELECT election,MIN(poll_station) AS poll_station,MIN(stream) AS stream,
                            SUM(votes) AS participation,
@@ -3228,9 +3241,11 @@ def central_stream_tally_rows(ref):
                     FROM simulation_certified_stream_tallies
                     WHERE session_date=%s AND {normalized_match}
                     GROUP BY election ORDER BY election""",
-                (selected_date,station_key,stream_key))
+                (selected_date,*match_parameters))
     geo_rows=cur.fetchall()
   return merge_paper_tally_rows(ref,vote_rows,geo_rows,selected_date)
+ except MixedVotingMethods:
+  raise
  except Exception as exc:
   app.logger.warning("Certified stream tally recovery failed for %s / %s: %s",station,stream,exc)
   return [],[]
@@ -3255,6 +3270,10 @@ def merge_paper_tally_rows(ref,vote_rows,geo_rows,session_date=None):
       ref.get("constituency") or "",ref.get("ward") or "",ref.get("poll_station") or "",ref.get("stream") or ""))
     submission=cur.fetchone()
   if not paper:return vote_rows,geo_rows
+  if (any(int(row.get("votes") or 0)>0 for row in vote_rows)
+      and (any(int(row.get("paper_votes") or 0)>0 for row in paper)
+           or int((submission or {}).get("paper_voter_count") or 0)>0)):
+   raise MixedVotingMethods("Tally blocked: electronic and paper votes exist for this stream. Ask the administrator to reconcile the records.")
   paper_voter_count=(submission or {}).get("paper_voter_count") if hasattr(submission,"get") else None
   if paper_voter_count is None:
    paper_voter_count=authoritative_paper_voter_count(ref)
@@ -3305,6 +3324,8 @@ def merge_paper_tally_rows(ref,vote_rows,geo_rows,session_date=None):
    item["participation"]=int(item.get("participation") or 0)+paper_voter_count
    item["skipped"]=int(item.get("skipped") or 0)+paper_skipped
   return list(votes.values()),list(geo.values())
+ except MixedVotingMethods:
+  raise
  except Exception as exc:
   app.logger.warning("Paper tally merge unavailable for %s / %s: %s",ref.get("poll_station"),ref.get("stream"),exc)
   return vote_rows,geo_rows
@@ -3518,8 +3539,13 @@ def open_stream():
  f=request.form; ps=f.get("poll_station","").strip(); st=f.get("stream","").strip()
 
  agent=current_agent_access()
+ if agent.get("voting_method") not in STATION_VOTING_METHODS:
+  return Response("Station voting method is missing. Ask the administrator to reset and pair the terminals again.",status=409)
  if norm_key(ps)!=norm_key(agent.get("poll_station")) or norm_key(st)!=norm_key(agent.get("stream")):
   return Response("OPENING BLOCKED: this agent is not assigned to the submitted polling-station stream.",status=403)
+
+ if ps and st:
+  ps=agent["poll_station"];st=agent["stream"]
 
  if not ps or not st:
   return render_template(
@@ -3580,9 +3606,9 @@ def open_stream():
   if c is not None:c.close()
  # Do not erase or conceal pre-existing votes. Preserve the count in the
  # opening snapshot and clearly certify that this was not a clean-zero opening.
- lock_data={"county":f.get("county","").strip(),"constituency":f.get("constituency","").strip(),
-            "ward":f.get("ward","").strip(),"poll_station":ps,"stream":st,
-            "poll_station_code":f.get("poll_station_code","").strip(),"session_date":today_iso()}
+ lock_data={"county":str(agent.get("county") or "").strip(),"constituency":str(agent.get("constituency") or "").strip(),
+            "ward":str(agent.get("ward") or "").strip(),"poll_station":ps,"stream":st,
+            "poll_station_code":str(agent.get("poll_station_code") or "").strip(),"session_date":today_iso()}
  owner_token=request.cookies.get(TERMINAL_OWNER_COOKIE,"") or secrets.token_urlsafe(32)
 
  pending_release=pending_terminal_release()
@@ -3647,8 +3673,8 @@ def open_stream():
   c.execute("""INSERT OR IGNORE INTO stream_sessions
   (session_date,county,constituency,ward,poll_station,stream,poll_station_code,opened_at,
    opening_zero_votes,opening_precast_voters,opening_lat,opening_lon,opening_accuracy)
-  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",(today_iso(),f.get("county",""),f.get("constituency",""),f.get("ward",""),ps,st,
-   f.get("poll_station_code",""),now,1 if precast==0 else 0,precast,opening_lat,opening_lon,opening_accuracy))
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",(today_iso(),str(agent.get("county") or "").strip(),str(agent.get("constituency") or "").strip(),str(agent.get("ward") or "").strip(),ps,st,
+   str(agent.get("poll_station_code") or "").strip(),now,1 if precast==0 else 0,precast,opening_lat,opening_lon,opening_accuracy))
   c.commit()
  except Exception:
   if c is not None:
@@ -3684,8 +3710,8 @@ def open_stream():
  # runs independently so a slow candidate image/service cannot delay the
  # officer's transition to the opened-stream control page.
  defer_opening_report_deposit({
-  "session_date":today_iso(),"county":f.get("county","").strip(),
-  "constituency":f.get("constituency","").strip(),"ward":f.get("ward","").strip(),
+  "session_date":today_iso(),"county":str(agent.get("county") or "").strip(),
+  "constituency":str(agent.get("constituency") or "").strip(),"ward":str(agent.get("ward") or "").strip(),
   "poll_station":ps,"stream":st,"opened_at":now,
   "opening_precast_voters":precast,
   "opening_lat":opening_lat,"opening_lon":opening_lon,"opening_accuracy":opening_accuracy
@@ -3717,6 +3743,8 @@ def open_stream():
 def close_stream():
  ps=request.form.get("poll_station","").strip(); st=request.form.get("stream","").strip()
  agent=current_agent_access()
+ if agent.get("voting_method") not in STATION_VOTING_METHODS:
+  return Response("Station voting method is missing. Ask the administrator to reset and pair the terminals again.",status=409)
  if norm_key(ps)!=norm_key(agent.get("poll_station")) or norm_key(st)!=norm_key(agent.get("stream")):
   return Response("CLOSING BLOCKED: this agent is not assigned to this polling-station stream.",status=403)
  lock=terminal_lock()
@@ -3817,7 +3845,7 @@ def close_stream():
  # Once closed, voting stops unless an authenticated administrator explicitly reopens this training stream.
  # Preserve a signed read-only reference so the closed stream's tally dashboard
  # remains available for opening, viewing and printing.
- resp=redirect(url_for("paper_tally"))
+ resp=redirect(url_for("paper_tally" if agent["voting_method"]=="paper" else "tallies"))
  resp.delete_cookie(TERMINAL_ACTIVE_COOKIE)
  resp.set_cookie(
   TERMINAL_CLOSED_COOKIE,
@@ -3825,17 +3853,27 @@ def close_stream():
    "session_date":lock.get("session_date",today_iso()),
    "poll_station":ps,
    "stream":st,
-   "poll_station_code":lock.get("poll_station_code","")
+   "poll_station_code":lock.get("poll_station_code",""),
+   "voting_method":agent["voting_method"]
   }),
   httponly=True,samesite="Lax",secure=request.is_secure,max_age=86400
  )
  return resp
 
+def assert_no_electronic_events(cur,ref):
+ cur.execute("""SELECT 1 FROM simulation_dashboard_vote_events
+    WHERE county=%s AND constituency=%s AND ward=%s AND poll_station=%s AND stream=%s LIMIT 1""",
+    tuple(ref[field] for field in ("county","constituency","ward","poll_station","stream")))
+ if cur.fetchone():
+  raise MixedVotingMethods("Paper tally blocked: electronic ballots exist for this stream. Ask the administrator to reconcile the records.")
+
 @app.route("/stream/paper-tally",methods=["GET","POST"])
+@agent_access_required
 def paper_tally():
  """Capture one immutable candidate-by-candidate paper tally after closing."""
  agent=current_agent_access()
- if not agent:return redirect(f"{VOTER_VERIFICATION_BASE_URL}/login?mode=voting")
+ if agent.get("voting_method")!="paper":
+  return Response("Paper tally entry is available only for a station paired for Paper Voting.",status=409)
  available,ref,row=tallies_available()
  if not available or not row:return Response("Paper tally entry is available only after this stream is formally closed.",status=409)
  ref={"session_date":ref.get("session_date") or today_iso(),"county":row["county"] or "",
@@ -3847,12 +3885,17 @@ def paper_tally():
   existing=paper_tally_submission(ref)
   catalog=current_catalog_or_empty(ref)
   sections=[{"key":key,"title":title,"candidates":catalog.get(key,[])} for key,title,_ in ELECTIONS]
-  electronic_rows,_=central_stream_tally_rows(ref)
+  init_dashboard_db()
+  if locked_stream_vote_count(ref):
+   raise MixedVotingMethods("Paper tally blocked: electronic ballots exist for this stream.")
+  with central_control_db() as conn, conn.cursor() as cur:
+   assert_no_electronic_events(cur,ref)
   paper_voter_limit=authoritative_paper_voter_count(ref)
+ except MixedVotingMethods:
+  raise
  except Exception as exc:
   app.logger.exception("Paper tally page could not be prepared for %s / %s",ref["poll_station"],ref["stream"])
   return render_template("paper_tally_unavailable.html",ref=ref),503
- electronic={(str(r.get("election") or ""),str(r.get("candidate_id") or "")):int(r.get("votes") or 0) for r in electronic_rows}
  # Earlier builds accepted and locked an all-zero paper submission even when
  # the verification service recorded paper voters.  Treat that legacy state
  # as incomplete so the terminal can correct it instead of generating a false
@@ -3902,6 +3945,13 @@ def paper_tally():
      init_repository_db()
      with repository_db() as conn:
       with conn.cursor() as cur:
+       cur.execute("""SELECT closed_at FROM simulation_terminal_locks
+                      WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",
+                   (ref["session_date"],ref["poll_station"],ref["stream"]))
+       closed=cur.fetchone()
+       if not closed or not closed.get("closed_at"):
+        raise ValueError("Close this stream before submitting paper ballots.")
+       assert_no_electronic_events(cur,ref)
        if repairing_empty_submission:
         # Remove the invalid legacy lock and any electronic-only PDFs it
         # allowed. Corrected reports will be regenerated from combined totals.
@@ -3938,7 +3988,7 @@ def paper_tally():
     except Exception as exc:
      app.logger.exception("Paper tally submission failed for %s / %s",ref["poll_station"],ref["stream"])
      error="Paper tally was not saved: "+str(exc)
- return render_template("paper_tally.html",ref=ref,sections=sections,electronic=electronic,
+ return render_template("paper_tally.html",ref=ref,sections=sections,
                         existing=existing,csrf_token=csrf,error=error,
                         paper_voter_limit=paper_voter_limit)
 
@@ -4014,6 +4064,10 @@ def voting_stream_ready():
 @app.get("/")
 @agent_access_required
 def home():
+ if (current_agent_access() or {}).get("voting_method")=="paper":
+  return redirect(url_for("stream_control"))
+ if (current_agent_access() or {}).get("voting_method")!="electronic":
+  return Response("Station voting method is missing. Reset and pair the terminals again.",status=409)
  session.pop("post_reset_new_stream_locked",None)
  ready,lock,row=voting_stream_ready()
  return render_template("verify.html",stream_ready=ready,stream_row=row)
@@ -4035,6 +4089,7 @@ def next_voter():
 
 @app.post("/start")
 @agent_access_required
+@electronic_ballot_required
 def start():
  ready,lock,ss=voting_stream_ready()
  if not ready:
@@ -4091,6 +4146,7 @@ def start():
 
 @app.post("/membership/confirm")
 @agent_access_required
+@electronic_ballot_required
 def confirm_member():
  if not session.get("membership_verified") or not session.get("pending_voter_id"):
   return redirect(url_for("home"))
@@ -4224,6 +4280,7 @@ def membership_self_photo(kind):
 
 @app.route("/ballot/<int:step>",methods=["GET","POST"])
 @agent_access_required
+@electronic_ballot_required
 def ballot(step):
  if "voter_id" not in session:return redirect(url_for("home"))
  structure=cfg()
@@ -4284,6 +4341,7 @@ def ballot(step):
 
 @app.get("/review")
 @agent_access_required
+@electronic_ballot_required
 def review():
  if "voter_id" not in session:return redirect(url_for("home"))
  choices=session.get("choices",{})
@@ -4325,6 +4383,7 @@ def review():
 
 @app.post("/cast")
 @agent_access_required
+@electronic_ballot_required
 def cast():
  if "voter_id" not in session:return redirect(url_for("home"))
  choices=session.get("choices",{})
@@ -4357,6 +4416,12 @@ def cast():
   init_dashboard_db(); init_voter_access_db()
   with central_control_db() as conn:
    with conn.cursor() as cur:
+    cur.execute("""SELECT closed_at,released_at FROM simulation_terminal_locks
+                   WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",
+                (session_date,geo["poll_station"],geo["stream"]))
+    open_stream_lock=cur.fetchone()
+    if not open_stream_lock or open_stream_lock.get("closed_at") or open_stream_lock.get("released_at"):
+     raise ValueError("The stream is no longer open. This ballot was not saved.")
     cur.execute("""INSERT INTO voter_status(election_id,national_id)
                    VALUES(%s,%s) ON CONFLICT(election_id,national_id) DO NOTHING""",
                 (ELECTION_ID,voter))
@@ -5706,7 +5771,15 @@ def tallies():
 
  try:
   paper_voter_limit=authoritative_paper_voter_count(lock)
-  paper_ready=paper_tally_is_report_ready(lock,paper_voter_limit)
+  agent=current_agent_access() or {}
+  voting_method=lock.get("voting_method")
+  if not voting_method and all(norm_key(agent.get(k))==norm_key(lock.get(k)) for k in ("county","constituency","ward","poll_station","stream")):
+   voting_method=agent.get("voting_method")
+  if voting_method=="electronic" and paper_voter_limit>0:
+   raise MixedVotingMethods("Tally blocked: this electronic stream has paper voter records.")
+  paper_ready=voting_method=="electronic" or paper_tally_is_report_ready(lock,paper_voter_limit)
+ except MixedVotingMethods:
+  raise
  except Exception as exc:
   app.logger.exception("Paper-voter readiness could not be confirmed before tally generation")
   return render_template("paper_tally_unavailable.html",ref=lock),503
@@ -5757,10 +5830,15 @@ def tallies():
  # restarted and the terminal's local SQLite copy contains no fresh votes.
  try:
   central_vote_rows,central_geo_rows=central_stream_tally_rows(report_ref)
-  if central_vote_rows:
+  if central_vote_rows or voting_method=="paper":
    vote_rows=central_vote_rows
    geo_rows=central_geo_rows
+ except MixedVotingMethods:
+  raise
  except Exception as exc:
+  if voting_method=="paper":
+   app.logger.warning("Paper tally recovery failed: %s",exc)
+   return render_template("paper_tally_unavailable.html",ref=report_ref),503
   app.logger.warning("Central tally recovery failed; using local stream rows: %s",exc)
 
  vote_map={}
@@ -6218,6 +6296,8 @@ def certify_stream_tally(ref,election):
     "candidate_name":r.get("candidate_name") or "",
     "n":int(r.get("votes") or 0)
    } for r in recovered if str(r.get("election") or "").lower() in aliases]
+  except MixedVotingMethods:
+   raise
   except Exception as exc:
    app.logger.warning("Central stream certification lookup failed; using local votes: %s",exc)
  if not rows:

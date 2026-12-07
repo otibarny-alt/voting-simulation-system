@@ -1,10 +1,12 @@
 <!doctype html><link rel=stylesheet href=/static/style.css><script src="/static/terminal_lease.js" defer></script><meta name=viewport content="width=device-width,initial-scale=1">
-<header><b>Voting Stream Control</b><a href="/">Training ballot</a></header><div class=demo>TRAINING / SIMULATION ONLY</div>
+{% set station_method=(agent_access or {}).get('voting_method') %}
+<header><b>Voting Stream Control</b>{% if station_method=='electronic' %}<a href="/">Training ballot</a>{% endif %}</header><div class=demo>TRAINING / SIMULATION ONLY</div>
 <div class=wrap>
 <div class="odm-screen-header project-screen-brand">
  <img src="/static/odm_screen_header.png" alt="Orange Democratic Movement" class="odm-screen-header-image">
 </div>
 <div class=card>
+{% if station_method %}<p><strong>{{ 'PAPER VOTING ONLY' if station_method=='paper' else 'ELECTRONIC VOTING ONLY' }}</strong></p>{% endif %}
 {% if post_reset_new_stream_locked %}
 <div class="pre-opening-ribbon">Voting Control</div>
 {% else %}
@@ -20,7 +22,7 @@ This terminal is <b>not yet locked for voting</b>. Reset the terminal first, the
 The polling-station stream is centrally reserved to this device. Another device cannot unlock, close, reset, or take over this lock.
 {% endif %}
 </div>
-{% if row and row["opened_at"] and not row["closed_at"] and not reset_required %}
+{% if station_method=="electronic" and row and row["opened_at"] and not row["closed_at"] and not reset_required %}
 <div class="terminal-reset-form">
  <a href="/" class="reset-terminal-btn reset-terminal-button training-ballot-after-reset"
     onclick="this.classList.add('reset-clicked')">Proceed to Training Ballot</a>
@@ -217,7 +219,11 @@ if(openBtn){
  </div>
  {% endif %}
  <div class="closed-tally-action">
+  {% if station_method=='paper' %}
   <a class="closed-tally-btn" href="{{ url_for('paper_tally') }}">Submit Paper Ballot Tallies</a>
+  {% elif station_method=='electronic' %}
+  <a class="closed-tally-btn" href="{{ url_for('tallies') }}">View Electronic Tallies</a>
+  {% endif %}
  </div>
 {% endif %}
 <p><a target="_blank" rel="noopener" href="/stream/report?poll_station={{row['poll_station']|urlencode}}&stream={{row['stream']|urlencode}}">View / Print Opening Report</a> <small>(opens in a new tab)</small></p>
