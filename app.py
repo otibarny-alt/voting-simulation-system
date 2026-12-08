@@ -4405,6 +4405,16 @@ def sync_unmirrored_votes_to_dashboard():
  """
  if not DATABASE_URL:
   return 0
+ init_universal_reset_db()
+ try:
+  with central_control_db() as guard:
+   guard_reset_writes(guard)
+   return mirror_unmirrored_votes()
+ except UniversalResetInProgress:
+  return 0
+
+
+def mirror_unmirrored_votes():
  init_dashboard_db()
  c=con()
  rows=c.execute("""
@@ -7554,7 +7564,7 @@ def download_emergency_ballots_pdf():
   return Response("Emergency ballots could not be generated: "+str(exc),status=502,mimetype="text/plain")
 
 
-def voter_participation_status(national_ids):
+def voter_participation_status(national_ids, *, require_central=False):
  """Bulk-read participation status without exposing ballot selections."""
  ids=[];seen=set()
  for value in national_ids:
@@ -7577,6 +7587,7 @@ def voter_participation_status(national_ids):
                             "voting_method":("Paper" if str(row.get("verified_by") or "").upper()=="PAPER_BALLOT" else "Electronic")}
   return statuses
  except Exception:
+  if require_central:raise
   app.logger.warning("Central voter status lookup failed; using local vote fallback",exc_info=True)
   c=con()
   try:
@@ -8006,67 +8017,208 @@ def admin_backfill_test_phones_status():
  return response
 
 
-@app.post("/admin/data-files/reset-test-data")
-def admin_reset_test_data():
- """Remove simulation data while preserving registers, officials and configuration."""
- if not repository_admin_logged_in():
-  return redirect(url_for("repository_admin_login",next=url_for("admin_data_files")))
- if not validate_master_register_admin_post():
-  session["data_files_error"]="Security token expired. Reload the page and try again."
-  return redirect(url_for("admin_data_files")+"#clean-test-reset")
- if request.form.get("confirmation","").strip()!="CLEAR TEST DATA":
-  session["data_files_error"]="Reset cancelled. Type CLEAR TEST DATA exactly to confirm."
-  return redirect(url_for("admin_data_files")+"#clean-test-reset")
- # Candidate applications, approvals and ballot catalogues are deliberately
- # preserved. A clean voting test should reset participation and tallies, not
- # force administrators to register every test candidate again.
+UNIVERSAL_RESET_SCHEMA = """CREATE TABLE IF NOT EXISTS simulation_universal_resets(
+ reset_id TEXT PRIMARY KEY, cutoff TIMESTAMPTZ NOT NULL,
+ election_id TEXT NOT NULL, phase TEXT NOT NULL, retry_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+ started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), completed_at TIMESTAMPTZ)"""
+UNIVERSAL_RESET_LOCK = 68121313
+_UNIVERSAL_RESET_SCHEMA_READY = False
+_UNIVERSAL_RESET_SCHEMA_LOCK = threading.Lock()
 
+
+def init_universal_reset_db():
+ global _UNIVERSAL_RESET_SCHEMA_READY
+ if _UNIVERSAL_RESET_SCHEMA_READY:return
+ with _UNIVERSAL_RESET_SCHEMA_LOCK:
+  if not _UNIVERSAL_RESET_SCHEMA_READY:
+   with central_control_db() as conn:
+    conn.execute(UNIVERSAL_RESET_SCHEMA)
+   _UNIVERSAL_RESET_SCHEMA_READY=True
+
+
+def universal_reset_deadline():
+ value=os.getenv("UNIVERSAL_RESET_BEFORE","").strip()
+ if not value:return None
+ try:deadline=datetime.fromisoformat(value)
+ except ValueError:return None
+ return deadline if deadline.tzinfo is not None else None
+
+
+def latest_universal_reset(conn):
+ return conn.execute("""SELECT reset_id,cutoff,election_id,phase,started_at,completed_at
+                         FROM simulation_universal_resets ORDER BY started_at DESC LIMIT 1""").fetchone()
+
+
+class UniversalResetInProgress(Exception):
+ pass
+
+
+def guard_reset_writes(conn):
+ locked=conn.execute("SELECT pg_try_advisory_xact_lock_shared(%s) AS acquired",
+                     (UNIVERSAL_RESET_LOCK,)).fetchone()
+ if not locked["acquired"]:raise UniversalResetInProgress("Universal reset in progress. Retry after it finishes.")
+ latest=latest_universal_reset(conn)
+ if latest and latest["phase"]!="complete":
+  raise UniversalResetInProgress("Universal reset in progress. Retry after the administrator completes it.")
+ return latest
+
+
+@app.before_request
+def hold_reset_guard_on_voting_writes():
+ protected={"agent_access","start","confirm_member","ballot","cast","open_stream","close_stream",
+            "paper_tally","admin_reopen_stream","deposit_report","id_serial_lookup","terminal_reset"}
+ if not DATABASE_URL or request.endpoint not in protected:return
+ # A reset waits for in-flight operations to finish and holds the same lock
+ # exclusively. New operations fail while the persisted reset is incomplete.
+ if request.method!="POST" and request.endpoint!="agent_access":return
+ init_universal_reset_db()
+ conn=central_control_db()
  try:
-  if not DATABASE_URL:
-   raise RuntimeError("DATABASE_URL is not configured")
-  central_tables=(
-   "simulation_pdf_reports","simulation_opening_pdf_reports",
-   "simulation_certified_stream_tallies","simulation_dashboard_vote_events",
-   "simulation_paper_vote_tallies","simulation_paper_tally_submissions",
-   "simulation_terminal_locks","voter_admission_approvals","voter_status",
-   "simulation_agent_handoffs",
-  )
-  # A repository can contain many PDF blobs, so allow the atomic cleanup
-  # transaction up to two minutes to finish.
-  with psycopg.connect(
-   pg_url(),row_factory=dict_row,connect_timeout=10,
-   options="-c statement_timeout=120000"
-  ) as conn:
-   with conn.cursor() as cur:
-    for table in central_tables:
-     cur.execute("SELECT to_regclass(%s) AS table_name",(table,))
-     if cur.fetchone()["table_name"]:
-      cur.execute(f'DELETE FROM "{table}"')
-   conn.commit()
-  local=con()
-  try:
-   local.execute("BEGIN IMMEDIATE")
+  last=guard_reset_writes(conn)
+ except UniversalResetInProgress as exc:
+  conn.close()
+  return Response(str(exc),status=503)
+ except Exception:
+  conn.close()
+  app.logger.exception("Could not confirm universal reset status")
+  return Response("Terminal reset status is temporarily unavailable. Retry shortly.",status=503)
+ g.universal_reset_guard=conn
+ if last and request.endpoint in {"start","confirm_member","ballot","cast","open_stream","close_stream","paper_tally","terminal_reset"}:
+  agent=current_agent_access()
+  if agent and float(agent.get("authenticated_at") or 0)<=last["completed_at"].timestamp():
+   session.pop("voting_agent",None)
+   return clear_voting_terminal_access_cookie(redirect(url_for("terminal_login"),code=303))
+
+
+@app.teardown_request
+def release_reset_write_guard(_error):
+ conn=g.pop("universal_reset_guard",None)
+ if conn is not None:conn.close()
+
+
+def verifier_reset_step(reset_id,action):
+ response=requests.post(f"{VOTER_VERIFICATION_BASE_URL}/api/admin/terminal-sessions/reset-all",
+                       headers={"X-Terminal-Bridge-Secret":AGENT_SSO_SECRET},
+                       json={"reset_id":reset_id,"action":action,"election_id":ELECTION_ID},
+                       timeout=(4,35))
+ if not response.ok or not response.json().get("ok"):
+  raise RuntimeError(f"The Verification service could not {action} terminal sessions (HTTP {response.status_code}).")
+
+
+def clear_universal_reset_data(conn):
+ for table in ("simulation_pdf_reports","simulation_opening_pdf_reports",
+               "simulation_certified_stream_tallies","simulation_dashboard_vote_events",
+               "simulation_paper_vote_tallies","simulation_paper_tally_submissions",
+               "simulation_terminal_locks","simulation_agent_handoffs",
+               "voter_admission_approvals","voter_status"):
+  existing=conn.execute("SELECT to_regclass(%s) AS table_name",(table,)).fetchone()
+  if not existing["table_name"]:continue
+  if table in {"voter_admission_approvals","voter_status"}:
+   conn.execute(f'DELETE FROM "{table}" WHERE election_id=%s',(ELECTION_ID,))
+  else:
+   conn.execute(f'DELETE FROM "{table}"')
+ with serial_lookup_db() as serial_db:
+  for table in ("serial_lookup_terminal_sessions","serial_lookup_completed_checks"):
+   if not serial_db.execute("SELECT to_regclass(%s) AS table_name",(table,)).fetchone()["table_name"]:continue
+   if table=="serial_lookup_completed_checks":
+    serial_db.execute("DELETE FROM serial_lookup_completed_checks WHERE election_id=%s",(ELECTION_ID,))
+   else:serial_db.execute("DELETE FROM serial_lookup_terminal_sessions")
+ local=con()
+ try:
+  with local:
    local.execute("DELETE FROM demo_votes")
    local.execute("DELETE FROM stream_sessions")
-   local.execute("DELETE FROM sqlite_sequence WHERE name IN ('demo_votes','stream_sessions')")
-   local.commit()
-  finally:
-   local.close()
- except Exception as exc:
-  app.logger.exception("Voting clean-test reset failed")
-  session["data_files_error"]="No voting reset was completed. Correct the error and retry: "+str(exc)
-  return redirect(url_for("admin_data_files")+"#clean-test-reset")
+ finally:
+  local.close()
 
- for key in list(session.keys()):
-  if key not in {"repository_admin","data_files_csrf"}:
-   session.pop(key,None)
- session["data_files_message"]=(
-  "Clean testing reset completed. All candidates were preserved. Votes, voter voting status, "
-  "stream locks, certified tallies, and opening/closing reports were cleared. "
-  "The voters register now shows every member as Not Voted. Membership, officials, "
-  "polling locations, and configuration were preserved."
- )
- return redirect(url_for("admin_data_files")+"#clean-test-reset")
+
+def run_universal_terminal_reset(request_id):
+ if not DATABASE_URL or not SERIAL_LOOKUP_DATABASE_URL or not AGENT_SSO_SECRET:
+  raise ValueError("Configure the voting and lookup databases and the shared Verification bridge before resetting.")
+ init_universal_reset_db()
+ with psycopg.connect(pg_url(),row_factory=dict_row,connect_timeout=10,
+                      options="-c statement_timeout=90000") as conn:
+  got_lock=conn.execute("SELECT pg_try_advisory_lock(%s) AS acquired",(UNIVERSAL_RESET_LOCK,)).fetchone()
+  if not got_lock["acquired"]:
+   raise ValueError("A terminal operation is still running. Wait briefly, then retry the universal reset.")
+  recorded=conn.execute("SELECT phase FROM simulation_universal_resets WHERE reset_id=%s OR %s=ANY(retry_ids)",
+                        (request_id,request_id)).fetchone()
+  if recorded and recorded["phase"]=="complete":return
+  latest=latest_universal_reset(conn)
+  if latest and latest["phase"]!="complete":
+   if latest["election_id"]!=ELECTION_ID:
+    raise ValueError("Restore the previous election ID to finish the incomplete reset.")
+   reset_id=latest["reset_id"]
+   phase=latest["phase"]
+   if not recorded:
+    conn.execute("UPDATE simulation_universal_resets SET retry_ids=array_append(retry_ids,%s) WHERE reset_id=%s",
+                 (request_id,reset_id))
+    conn.commit()
+  else:
+   deadline=universal_reset_deadline()
+   if not deadline or kenya_now()>=deadline:
+    raise ValueError("The universal reset is disabled. Set the pre-voting deadline before voting starts.")
+   reset_id=request_id
+   verifier_reset_step(reset_id,"check")
+   if kenya_now()>=deadline:
+    raise ValueError("The pre-voting reset deadline has passed.")
+   phase="started"
+   conn.execute("""INSERT INTO simulation_universal_resets(reset_id,cutoff,election_id,phase)
+                   VALUES(%s,%s,%s,%s)""",(reset_id,deadline,ELECTION_ID,phase))
+   conn.commit()
+  if phase=="started":
+   verifier_reset_step(reset_id,"pause")
+   clear_universal_reset_data(conn)
+   conn.execute("UPDATE simulation_universal_resets SET phase='cleared' WHERE reset_id=%s",(reset_id,))
+   conn.commit()
+  verifier_reset_step(reset_id,"resume")
+  conn.execute("""UPDATE simulation_universal_resets SET phase='complete',completed_at=NOW()
+                   WHERE reset_id=%s""",(reset_id,))
+  conn.commit()
+ invalidate_repository_cache()
+ _REGISTER_SUMMARY_CACHE.clear()
+ for cache in (_GOV_DASHBOARD_CACHE,_SEN_DASHBOARD_CACHE,_PRES_DASHBOARD_CACHE,
+               _WOMAN_REP_DASHBOARD_CACHE,_MNA_DASHBOARD_CACHE,_MCA_DASHBOARD_CACHE):
+  cache["payload"]=None
+
+
+@app.post("/admin/data-files/reset-test-data")
+@app.post("/admin/data-files/terminal-resets/all")
+def admin_reset_test_data():
+ """Release every terminal and clear pre-voting simulation data."""
+ target=url_for("admin_terminal_resets")
+ if not repository_admin_logged_in():
+  return redirect(url_for("repository_admin_login",next=target))
+ supplied=request.form.get("csrf_token","").encode()
+ expected=str(session.get("terminal_reset_csrf") or session.get("data_files_csrf") or "").encode()
+ if request.path.endswith("/reset-test-data"):
+  expected=str(session.get("data_files_csrf") or "").encode()
+ if not supplied or not expected or not hmac.compare_digest(supplied,expected):
+  flash("Security token expired. Reload the page and try again.","error")
+ elif request.form.get("confirmation","").strip()!="CLEAR TEST DATA":
+  flash("Type CLEAR TEST DATA exactly to confirm the universal reset.","error")
+ else:
+  try:
+   reset_id=request.form.get("reset_request_id","")
+   if not re.fullmatch(r"[a-f0-9]{32}",reset_id):
+    raise ValueError("Reload the reset page to get a fresh confirmation form.")
+   run_universal_terminal_reset(reset_id)
+  except ValueError as exc:
+   flash(str(exc),"error")
+  except Exception:
+   app.logger.exception("Universal terminal reset did not complete")
+   flash("The universal reset has not completed. Retry from this page before opening any terminals.","error")
+  else:
+   for key in tuple(session):
+    if key not in {"repository_admin","data_files_csrf","terminal_reset_csrf"}:
+     session.pop(key,None)
+   flash("Universal reset complete. All terminal sessions were released and simulation votes, station methods, tallies and reports were cleared.","success")
+   response=redirect(target)
+   for cookie in (VOTING_TERMINAL_ACCESS_COOKIE,TERMINAL_LOCK_COOKIE,TERMINAL_OWNER_COOKIE,
+                  TERMINAL_ACTIVE_COOKIE,TERMINAL_CLOSED_COOKIE,TERMINAL_PENDING_RELEASE_COOKIE):
+    response.delete_cookie(cookie)
+   return response
+ return redirect(target)
 
 
 @app.post("/admin/data-files/master-register/schema")
@@ -8198,7 +8350,8 @@ def admin_terminal_resets():
    error="Active terminals could not be loaded from the Verification service. No session was changed. Retry shortly."
  return render_template("admin_terminal_resets.html",terminals=terminals,error=error,csrf_token=token,
                         filters=filters,counties=counties,constituencies=constituencies,
-                        wards=wards,polling_stations=polling_stations)
+                        wards=wards,polling_stations=polling_stations,
+                        universal_reset_before=universal_reset_deadline(),reset_request_id=uuid.uuid4().hex)
 
 
 @app.route("/admin/data-files",methods=["GET","POST"])
@@ -8985,16 +9138,20 @@ def api_voters_register_count():
 @app.post("/admin/voters-register/voting-status")
 def admin_voters_register_voting_status():
  if not repository_admin_logged_in():return jsonify({"ok":False,"error":"Administrator login required."}),403
- payload=request.get_json(silent=True) or {};ids=payload.get("national_ids") or []
- if not isinstance(ids,list):return jsonify({"ok":False,"error":"national_ids must be a list."}),400
- cleaned=[clean_national_id(value) for value in ids[:5000] if clean_national_id(value)]
+ payload=request.get_json(silent=True)
+ if not isinstance(payload,dict) or not isinstance(payload.get("national_ids"),list):
+  return jsonify({"ok":False,"error":"national_ids must be a list."}),400
+ cleaned=list(dict.fromkeys(filter(None,map(clean_national_id,payload["national_ids"][:5000]))))
  try:
-  voted=voter_participation_status(cleaned)
-  return jsonify({"ok":True,"statuses":{item:("Voted" if item in voted else "Not Voted") for item in cleaned},
-                  "methods":{item:(voted.get(item) or {}).get("voting_method","") for item in cleaned},
-                  "updated_at":kenya_now().isoformat(timespec="seconds")})
- except Exception as exc:
-  return jsonify({"ok":False,"error":"Voting status is temporarily unavailable: "+str(exc)}),503
+  voted=voter_participation_status(cleaned,require_central=bool(DATABASE_URL))
+ except Exception:
+  app.logger.warning("Live voters-register status lookup failed",exc_info=True)
+  return jsonify({"ok":False,"error":"Voting status is temporarily unavailable."}),503
+ response=jsonify({"ok":True,"statuses":{item:("Voted" if item in voted else "Not Voted") for item in cleaned},
+                   "methods":{item:(voted.get(item) or {}).get("voting_method","") for item in cleaned},
+                   "updated_at":kenya_now().isoformat(timespec="seconds")})
+ response.headers["Cache-Control"]="no-store, private"
+ return response
 
 @app.get("/admin/voters-register/summary")
 def admin_voters_register_summary():
@@ -9866,7 +10023,14 @@ def defer_opening_report_deposit(snapshot):
  def worker():
   try:
    with app.app_context():
-    deposit_opening_report_snapshot(snapshot)
+    init_universal_reset_db()
+    with central_control_db() as guard:
+     latest=guard_reset_writes(guard)
+     if latest:
+      opened_at=datetime.fromisoformat(str(snapshot.get("opened_at") or ""))
+      if opened_at.tzinfo is None:opened_at=opened_at.replace(tzinfo=kenya_now().tzinfo)
+      if opened_at<=latest["started_at"]:return
+     deposit_opening_report_snapshot(snapshot)
   except Exception:
    app.logger.exception("Automatic opening-report repository deposit failed for %s / %s",snapshot.get("poll_station"),snapshot.get("stream"))
   finally:

@@ -1,10 +1,29 @@
 <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Station Terminal Reset</title><link rel="stylesheet" href="{{url_for('static',filename='style.css')}}"><style>
 body{background:#f4f6f8;color:#17202a}.wrap{max-width:1100px;margin:28px auto;padding:0 18px}.card{background:#fff;border:1px solid #ddd;border-radius:13px;padding:22px;box-shadow:0 5px 22px #0001}.notice{padding:14px;background:#fff3cd;border-left:6px solid #ef7d00;border-radius:7px}.flash,.error{padding:12px;margin:12px 0;border-radius:7px}.flash.success{background:#e5f5e9}.flash.error,.error{background:#fdecec}.filters{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));gap:12px;margin:18px 0;padding:15px;background:#f7f8fa;border:1px solid #d6d9dd;border-radius:9px}.filters label{font-weight:800}.filters select{display:block;width:100%;margin-top:6px;padding:10px;border:1px solid #9ba3aa;border-radius:6px;background:#fff}.filter-actions{grid-column:1/-1;display:flex;gap:10px;align-items:center}.apply,.clear{padding:9px 15px;border-radius:7px;font-weight:800;text-decoration:none}.apply{background:#111;color:#fff;border:3px solid #ef7d00}.clear{color:#8a3a00;border:1px solid #d48a45;background:#fff}.scope{padding:10px 12px;background:#eaf3ff;border-left:5px solid #2468a2;border-radius:6px}table{width:100%;border-collapse:collapse;margin-top:18px}th,td{border-bottom:1px solid #ddd;padding:11px;text-align:left}th{background:#f0f2f4}.active{color:#14732a;font-weight:800}.waiting{color:#8a5b00;font-weight:800}.reset{background:#111;color:#fff;border:3px solid #ef7d00;border-radius:8px;padding:9px 13px;font-weight:800;cursor:pointer}.back{display:inline-block;margin-bottom:14px;color:#9a3e00;font-weight:800}@media(max-width:760px){.filters{grid-template-columns:1fr 1fr}}@media(max-width:480px){.filters{grid-template-columns:1fr}}
+.universal-reset{margin:18px 0;padding:16px;border:2px solid #a52a22;border-radius:9px;background:#fff1ef}
+.universal-reset h2{margin-top:0}.universal-reset input{display:block;width:100%;max-width:320px;padding:10px;margin:8px 0}
+.universal-reset .reset{background:#8f201a;border-color:#8f201a}
 </style></head><body><main class="wrap"><a class="back" href="{{url_for('admin_data_files')}}">← Back to Admin Data Files</a><section class="card">
 <h1>Verification and Voting Terminal Reset</h1><div class="notice"><b>Administrator-only control:</b> resetting a station signs out both its Entrance Verification and paired Voting Terminal. Use this only when changing devices, correcting a station login, or preparing for a new session.</div>
 {% with messages=get_flashed_messages(with_categories=true) %}{% for category,message in messages %}<div class="flash {{category}}">{{message}}</div>{% endfor %}{% endwith %}
 {% if error %}<div class="error">{{error}}</div>{% endif %}
+<section class="universal-reset" id="universal-reset">
+ <h2>Universal Pre-Voting Reset</h2>
+ <p>Release all Entrance Verification, Voting, and ID-to-Serial Lookup terminals across all stations. This permanently clears simulation votes, voting status, station voting methods, tallies, and opening and closing reports.</p>
+ {% if universal_reset_before %}
+ <p>New resets are allowed before <strong>{{ universal_reset_before.strftime('%d %b %Y, %H:%M %z') }}</strong>.</p>
+ {% else %}
+ <p>Set <code>UNIVERSAL_RESET_BEFORE</code> on the voting service before starting a new reset.</p>
+ {% endif %}
+ <form method="post" action="{{ url_for('admin_reset_test_data') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="reset_request_id" value="{{ reset_request_id }}">
+  <label for="reset-all-confirmation"><strong>Type CLEAR TEST DATA to confirm</strong></label>
+  <input id="reset-all-confirmation" name="confirmation" autocomplete="off" required>
+  <button type="submit" class="reset">Reset All Terminals and Clear Test Votes</button>
+ </form>
+</section>
 <form class="filters" method="get">
  <label>County<select name="county" onchange="this.form.submit()"><option value="">Select county</option>{% for value in counties %}<option value="{{value}}" {{'selected' if filters.county==value else ''}}>{{value}}</option>{% endfor %}</select></label>
  <label>Constituency<select name="constituency" onchange="this.form.submit()" {{'disabled' if not filters.county else ''}}><option value="">All constituencies</option>{% for value in constituencies %}<option value="{{value}}" {{'selected' if filters.constituency==value else ''}}>{{value}}</option>{% endfor %}</select></label>
