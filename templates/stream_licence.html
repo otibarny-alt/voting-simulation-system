@@ -15,6 +15,14 @@
     input, select { display: block; box-sizing: border-box; width: 100%; padding: .65rem; margin: .4rem 0 1rem; }
     button { background: #111; color: white; border: 2px solid #ef7d00; border-radius: 7px;
              font-weight: 700; padding: .6rem .9rem; cursor: pointer; }
+    .bulk-controls { display:grid; grid-template-columns:repeat(auto-fit,minmax(11rem,1fr)); gap:.75rem; }
+    .bulk-list { max-height:26rem; overflow:auto; border:1px solid #ccd3db; border-radius:8px; }
+    .bulk-stream { display:flex; align-items:center; gap:.7rem; min-height:48px; padding:.6rem .75rem; border-bottom:1px solid #e1e5e9; }
+    .bulk-stream:last-child { border-bottom:0; }
+    .bulk-stream input { appearance:auto; flex:none; width:1.25rem; height:1.25rem; margin:0; }
+    .bulk-stream span { overflow-wrap:anywhere; }
+    .bulk-stream small { display:block; }
+    .bulk-total { font-size:1.15rem; font-weight:700; }
     .notice { padding: .7rem; background: #fff1c7; border-radius: 5px; }
     table { border-collapse: collapse; width: 100%; }
     th, td { padding: .45rem; text-align: left; border-bottom: 1px solid #ddd; overflow-wrap: anywhere; }
@@ -23,16 +31,19 @@
 </head>
 <body>
 <main>
-  <h1>{% if page == 'purchase' %}Terminals License{% elif page == 'invite' %}Create stream checkout link{% elif page == 'claim' %}Retrieve terminal credentials{% else %}Pay for a stream licence{% endif %}</h1>
+  <h1>{% if page == 'purchase' %}Terminals License{% elif page == 'bulk' %}Buy terminal licences in bulk{% elif page == 'invite' %}Create stream checkout link{% elif page == 'claim' %}Retrieve terminal credentials{% else %}Terminal licence checkout{% endif %}</h1>
   {% if mode == 'sandbox' %}<p class="notice">M-PESA sandbox. This checkout issues sample credentials only.</p>{% endif %}
   {% if row is defined %}<h2>{{ row.stream }}</h2>
   <p>{{ row.polling_station }}{% if row.polling_station_code %} ({{ row.polling_station_code }}){% endif %} · {{ row.ward }} · {{ row.constituency }} · {{ row.county }}</p>{% endif %}
-  {% if page != 'claim' %}
-    <p><strong>KES {{ '{:,}'.format(amount) }}</strong> for Entrance Verification, Voting, and ID-to-Serial Lookup for this stream.</p>
+  {% if page == 'checkout' %}
+    <p><strong>KES {{ '{:,}'.format(amount) }}</strong> for {{ rows|length }} selected stream{% if rows|length != 1 %}s{% endif %}.</p>
+  {% elif page != 'claim' %}
+    <p><strong>KES {{ '{:,}'.format(amount) }} per stream</strong> for Entrance Verification, Voting, and ID-to-Serial Lookup.</p>
   {% endif %}
   {% if error %}<p role="alert">{{ error }}</p>{% endif %}
 
   {% if page == 'purchase' %}
+    <p><a href="{{ url_for('.bulk_purchase') }}">Buy licences for multiple streams</a></p>
     <form method="post" id="stream-purchase" data-locations="{{ url_for('.locations') }}" data-selection='{{ selection|tojson }}'>
       <input type="hidden" name="csrf" value="{{ csrf }}">
       {% for field, label in [('county','County'), ('constituency','Constituency'), ('ward','Ward'), ('station','Polling station'), ('stream','Stream')] %}
@@ -53,6 +64,29 @@
       <noscript><p>Enable JavaScript to select your stream.</p></noscript>
     </form>
     <script src="{{ url_for('static', filename='stream_purchase.js') }}" defer></script>
+  {% elif page == 'bulk' %}
+    <p>Choose a constituency and optionally narrow the list to one ward. Tick the streams you want to buy in one checkout.</p>
+    {% if mode == 'production' %}<p>Use the same approved email for all selected streams.</p>{% endif %}
+    <form method="post" id="bulk-purchase" data-locations="{{ url_for('.locations') }}" data-streams="{{ url_for('.bulk_streams') }}" data-selection='{{ selection|tojson }}' data-keys='{{ keys|tojson }}' data-price="{{ amount }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <div class="bulk-controls">
+        <label>County<select name="county" required disabled><option value="">Select county</option></select></label>
+        <label>Constituency<select name="constituency" required disabled><option value="">Select constituency</option></select></label>
+        <label>Ward<select name="ward" disabled><option value="">All wards</option></select></label>
+      </div>
+      <p id="bulk-status" role="status"></p>
+      <button type="button" id="reload-bulk" hidden>Retry loading streams</button>
+      <div id="bulk-stream-list" class="bulk-list" aria-label="Polling streams" hidden></div>
+      <p id="bulk-total" class="bulk-total" aria-live="polite">0 streams selected · KES 0</p>
+      <label>Email for credential delivery<input name="email" type="email" value="{{ email }}" maxlength="254" autocomplete="email" required></label>
+      <label>Confirm email address<input name="confirm_email" type="email" maxlength="254" autocomplete="off" required></label>
+      <label>M-PESA phone number<input name="phone" type="tel" maxlength="24" value="{{ phone }}" autocomplete="tel" required></label>
+      <button type="submit" id="bulk-pay" disabled>Send M-PESA prompt</button>
+      <noscript><p>Enable JavaScript to select streams.</p></noscript>
+    </form>
+    <p>To reopen a bulk payment, use the single-stream checkout and select any stream in the order with the same email.</p>
+    <p><a href="{{ url_for('.purchase') }}">Single-stream checkout</a></p>
+    <script src="{{ url_for('static', filename='stream_bulk_purchase.js') }}" defer></script>
   {% elif page == 'invite' %}
     {% if link %}
       <p>Share this checkout link with the authorized official. Credentials will be sent to the approved email after payment.</p>
@@ -68,8 +102,12 @@
     {% endif %}
     <p><a href="{{ url_for('terminal_credentials_lookup', county=row.county, constituency=row.constituency, ward=row.ward, polling_station=row.polling_station) }}">Back to station credentials</a></p>
   {% elif page == 'checkout' %}
+    <ul>{% for stream in rows %}<li>{{ stream.stream }} · {{ stream.ward }} · {{ stream.constituency }}</li>{% endfor %}</ul>
     <p class="stream-status" data-status="{{ purchase_status }}">{{ purchase_status }}</p>
-    {% if order.state in ['ready', 'failed'] %}
+    {% if order.state == 'failed' and order.bulk_stream_keys %}
+      <p class="notice">Payment was unsuccessful. The streams were released and can be selected again.</p>
+      <p><a href="{{ url_for('.bulk_purchase') }}">Return to bulk selection</a></p>
+    {% elif order.state in ['ready', 'failed'] %}
       {% if order.state == 'failed' %}<p class="notice">Payment was unsuccessful. You can request a new prompt.</p>{% endif %}
       <p>The credentials link will be sent to the email address approved by your administrator.</p>
       <form method="post">
@@ -91,15 +129,19 @@
     {% else %}
       <p class="notice">The payment request needs review. Contact the administrator with reference {{ order.id[:10] }} before attempting another payment.</p>
     {% endif %}
-    <p><a href="{{ url_for('.purchase') }}">Choose another stream</a></p>
+    <p><a href="{{ url_for('.bulk_purchase' if order.bulk_stream_keys else '.purchase') }}">Choose other streams</a></p>
   {% elif credentials %}
     <p class="notice">Save these credentials securely before leaving this page. The link can be used once.</p>
+    {% for stream, entries in credentials %}
+    <h2>{{ stream.stream }}</h2>
+    <p>{{ stream.polling_station }} · {{ stream.ward }} · {{ stream.constituency }}</p>
     <table>
       <thead><tr><th>Terminal</th><th>Login ID</th><th>Password</th></tr></thead>
-      <tbody>{% for role, id, password in credentials %}<tr><td>{{ role }}</td><td>{{ id }}</td><td>{{ password }}</td></tr>{% endfor %}</tbody>
+      <tbody>{% for role, id, password in entries %}<tr><td>{{ role }}</td><td>{{ id }}</td><td>{{ password }}</td></tr>{% endfor %}</tbody>
     </table>
+    {% endfor %}
   {% else %}
-    <p>Retrieve and save the credentials for your assigned polling stream.</p>
+    <p>Retrieve and save the credentials for {{ rows|length }} assigned stream{% if rows|length != 1 %}s{% endif %}.</p>
     <form method="post">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <button type="submit">Retrieve credentials</button>

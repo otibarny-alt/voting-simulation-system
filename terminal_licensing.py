@@ -1,4 +1,4 @@
-"""Per-stream M-PESA checkout and credential delivery."""
+"""M-PESA checkout and credential delivery for polling streams."""
 import base64
 import hashlib
 import json
@@ -7,6 +7,7 @@ import re
 import secrets
 import smtplib
 import ssl
+from collections import Counter
 from datetime import datetime
 from email.message import EmailMessage
 from urllib.parse import urlsplit
@@ -47,8 +48,14 @@ CREATE TABLE IF NOT EXISTS terminal_stream_licenses (
     paid_at TIMESTAMPTZ,
     emailed_at TIMESTAMPTZ,
     claimed_at TIMESTAMPTZ,
+    bulk_order_id TEXT,
+    bulk_stream_keys TEXT[],
     UNIQUE (mode, stream_key)
-)
+);
+ALTER TABLE terminal_stream_licenses ADD COLUMN IF NOT EXISTS bulk_order_id TEXT;
+ALTER TABLE terminal_stream_licenses ADD COLUMN IF NOT EXISTS bulk_stream_keys TEXT[];
+CREATE INDEX IF NOT EXISTS terminal_stream_licences_bulk_idx
+    ON terminal_stream_licenses (bulk_order_id) WHERE bulk_order_id IS NOT NULL;
 """
 
 
@@ -103,9 +110,9 @@ class Daraja:
             raise ValueError("Unexpected Daraja response")
         return data
 
-    def start(self, order, phone, callback):
+    def start(self, order, phone, callback, amount=PRICE):
         return self.call("/mpesa/stkpush/v1/processrequest", {
-            "TransactionType": self.transaction_type, "Amount": PRICE,
+            "TransactionType": self.transaction_type, "Amount": amount,
             "PartyA": phone, "PartyB": self.party_b, "PhoneNumber": phone,
             "CallBackURL": callback, "AccountReference": "TL" + order[:10],
             "TransactionDesc": "Stream licence",
@@ -156,25 +163,49 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         if not secrets.compare_digest(request.form.get("csrf", "").encode(), form_token().encode()):
             abort(403)
 
-    def find_assignment(key):
-        matches = [row for row in assignments() if stream_key(row) == key]
-        if len(matches) != 1:
+    def find_assignments(keys):
+        records = assignments()
+        key_set = set(keys)
+        matching = {}
+        for row in records:
+            key = stream_key(row)
+            if key in key_set:
+                if key in matching:
+                    abort(409, "The stream assignment must be reviewed by an administrator.")
+                matching[key] = row
+        if matching.keys() != key_set:
             abort(409, "The stream assignment must be reviewed by an administrator.")
-        row = matches[0]
-        for _, id_field, password_field in ROLES:
-            terminal_id = row.get(id_field)
-            if not terminal_id or not row.get(password_field):
-                abort(409, "The stream assignment is missing terminal credentials.")
-            if sum(item.get(id_field) == terminal_id for item in assignments()) != 1:
-                abort(409, "The stream assignment has a duplicate terminal ID.")
-        if any(
-            item.get("voting_id") == row["entrance_id"] or item.get("entrance_id") == row["voting_id"]
-            for item in assignments()
-        ):
-            abort(409, "The stream assignment shares an ID between entrance and voting roles.")
-        return row
+        ids = {field: Counter(row.get(field) for row in records) for _, field, _ in ROLES}
+        for row in matching.values():
+            for _, id_field, password_field in ROLES:
+                terminal_id = row.get(id_field)
+                if not terminal_id or not row.get(password_field):
+                    abort(409, "The stream assignment is missing terminal credentials.")
+                if ids[id_field][terminal_id] != 1:
+                    abort(409, "The stream assignment has a duplicate terminal ID.")
+            if ids["voting_id"][row["entrance_id"]] or ids["entrance_id"][row["voting_id"]]:
+                abort(409, "The stream assignment shares an ID between entrance and voting roles.")
+        return [matching[key] for key in keys]
+
+    def find_assignment(key):
+        return find_assignments([key])[0]
+
+    def order_rows(order):
+        return find_assignments(order["bulk_stream_keys"] or [order["stream_key"]])
+
+    def order_amount(order):
+        return PRICE * len(order["bulk_stream_keys"] or [order["stream_key"]])
+
+    def sync_bulk_streams(conn, order_id, state):
+        conn.execute(
+            """UPDATE terminal_stream_licenses SET state=%s,
+               paid_at=CASE WHEN %s='paid' THEN NOW() ELSE NULL END,
+               bulk_order_id=CASE WHEN %s='failed' THEN NULL ELSE bulk_order_id END
+               WHERE bulk_order_id=%s""", (state, state, state, order_id),
+        )
 
     def load(order_id, settings):
+        ensure_schema()
         with db() as conn:
             order = conn.execute(
                 "SELECT * FROM terminal_stream_licenses WHERE id=%s AND mode=%s",
@@ -196,10 +227,11 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             msg["From"] = smtp["sender"]
             msg["To"] = order["email"]
             msg["Subject"] = "M-PESA payment confirmed — polling-stream terminal licence"
-            amount = f"KES {PRICE:,}"
+            count = order_amount(order) // PRICE
+            amount = f"KES {order_amount(order):,}"
             test_notice = "Sandbox test. No live credentials will be issued.\n\n" if settings.mode == "sandbox" else ""
             msg.set_content(
-                f"{test_notice}Payment confirmed for one polling stream ({amount}).\n"
+                f"{test_notice}Payment confirmed for {count} polling stream{'s' if count != 1 else ''} ({amount}).\n"
                 f"Payment reference: {order['checkout_id']}\n\n"
                 f"Open this one-time link within 7 days to retrieve your terminal credentials:\n{link}\n"
             )
@@ -236,12 +268,14 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                     current_app.logger.warning("Daraja STK status query failed for licence %s", order_id)
                 if state:
                     with db() as conn:
-                        conn.execute(
+                        updated = conn.execute(
                             """UPDATE terminal_stream_licenses SET state=%s,
                                paid_at=CASE WHEN %s='paid' THEN NOW() ELSE NULL END
-                               WHERE id=%s AND state='pending' AND checkout_id=%s""",
+                               WHERE id=%s AND state='pending' AND checkout_id=%s RETURNING id""",
                             (state, state, order_id, check["checkout_id"]),
-                        )
+                        ).fetchone()
+                        if updated and order["bulk_stream_keys"]:
+                            sync_bulk_streams(conn, order_id, state)
             order = load(order_id, settings)
         if deliver_email and order["state"] == "paid" and not order["emailed_at"]:
             try:
@@ -279,36 +313,53 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             reserved = conn.execute(
                 """UPDATE terminal_stream_licenses SET state='starting',
                    checkout_id=NULL, checked_at=NULL
-                   WHERE id=%s AND state IN ('ready','failed') RETURNING id""",
+                   WHERE id=%s AND bulk_order_id IS NULL AND bulk_stream_keys IS NULL
+                   AND state IN ('ready','failed') RETURNING id""",
                 (order_id,),
             ).fetchone()
         if reserved:
-            callback = absolute(settings, "callback", token=signature("callback").dumps(order_id))
-            state, checkout_id = "review", None
-            try:
-                data = settings.start(order_id, phone, callback)
-                if str(data.get("ResponseCode")) == "0" and data.get("CheckoutRequestID"):
-                    state, checkout_id = "pending", data["CheckoutRequestID"]
-                elif data.get("errorCode") and not data.get("CheckoutRequestID"):
-                    state = "failed"
-            except (requests.RequestException, ValueError, KeyError):
-                current_app.logger.warning("Daraja STK initiation needs review for licence %s", order_id)
+            request_payment(order_id, phone, settings, PRICE)
+
+    def request_payment(order_id, phone, settings, amount, bulk=False):
+        callback = absolute(settings, "callback", token=signature("callback").dumps(order_id))
+        state, checkout_id = "review", None
+        try:
+            # Preserve the established single-stream provider call.
+            data = (settings.start(order_id, phone, callback, amount) if bulk
+                    else settings.start(order_id, phone, callback))
+            if str(data.get("ResponseCode")) == "0" and data.get("CheckoutRequestID"):
+                state, checkout_id = "pending", data["CheckoutRequestID"]
+            elif data.get("errorCode") and not data.get("CheckoutRequestID"):
+                state = "failed"
+        except (requests.RequestException, ValueError, KeyError):
+            current_app.logger.warning("Daraja STK initiation needs review for licence %s", order_id)
+        with db() as conn:
+            conn.execute(
+                "UPDATE terminal_stream_licenses SET state=%s, checkout_id=%s WHERE id=%s",
+                (state, checkout_id, order_id),
+            )
+            if bulk:
+                sync_bulk_streams(conn, order_id, state)
+
+    schema_ready = False
+
+    def ensure_schema():
+        nonlocal schema_ready
+        if not schema_ready:
             with db() as conn:
-                conn.execute(
-                    "UPDATE terminal_stream_licenses SET state=%s, checkout_id=%s WHERE id=%s",
-                    (state, checkout_id, order_id),
-                )
+                conn.execute("SELECT pg_advisory_xact_lock(41823902)")
+                conn.execute(SCHEMA)
+            schema_ready = True
 
     def stream_statuses(settings, keys):
         if not keys:
             return {}
-        placeholders = ", ".join(["%s"] * len(keys))
+        ensure_schema()
         with db() as conn:
-            conn.execute(SCHEMA)
             orders = conn.execute(
-                f"""SELECT stream_key,state FROM terminal_stream_licenses
-                    WHERE mode=%s AND stream_key IN ({placeholders})""",
-                (settings.mode, *keys),
+                """SELECT stream_key,state FROM terminal_stream_licenses
+                    WHERE mode=%s AND stream_key=ANY(%s)""",
+                (settings.mode, list(keys)),
             ).fetchall()
         states = {row["stream_key"]: row["state"] for row in orders}
         return {key: STATUS_LABELS.get(states.get(key, "ready"), "Payment under review") for key in keys}
@@ -354,7 +405,7 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
 
     @bp.get("/locations")
     def locations():
-        settings = config()
+        settings = Daraja()
         nodes, stations = catalog()
         parent = request.args.get("parent", "")
         options = nodes.get(parent, {})
@@ -394,8 +445,8 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             else:
                 key = selection["stream"]
                 find_assignment(key)
+                ensure_schema()
                 with db() as conn:
-                    conn.execute(SCHEMA)
                     if settings.mode == "sandbox" and not status_only:
                         conn.execute(
                             """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
@@ -403,7 +454,7 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                             (secrets.token_hex(16), settings.mode, key, email),
                         )
                     order = conn.execute(
-                        """SELECT id,email,state FROM terminal_stream_licenses
+                        """SELECT COALESCE(bulk_order_id,id) AS id,email,state FROM terminal_stream_licenses
                            WHERE mode=%s AND stream_key=%s""", (settings.mode, key),
                     ).fetchone()
                 if not order or order["email"].casefold() != email.casefold():
@@ -418,6 +469,93 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         return render_template("stream_licence.html", page="purchase", amount=PRICE,
                                csrf=form_token(), error=error, mode=settings.mode, selection=selection,
                                email=request.form.get("email", ""), phone=request.form.get("phone", ""))
+
+    def bulk_options(county, constituency, ward):
+        nodes, _stations = catalog()
+        if county not in nodes[""] or constituency not in nodes.get(county, {}):
+            return {}
+        wards = nodes.get(constituency, {})
+        if ward and ward not in wards:
+            return {}
+        return {
+            key: {"name": name, "ward": wards[ward_key], "station": station}
+            for ward_key in ([ward] if ward else wards)
+            for station_key, station in nodes.get(ward_key, {}).items()
+            for key, name in nodes.get(station_key, {}).items()
+        }
+
+    @bp.get("/bulk-streams")
+    def bulk_streams():
+        settings = config()
+        options = bulk_options(*(request.args.get(field, "") for field in ("county", "constituency", "ward")))
+        statuses = stream_statuses(settings, list(options))
+        return {"streams": [
+            {"key": key, **row, "status": statuses[key]}
+            for key, row in sorted(options.items(), key=lambda item: (
+                item[1]["ward"].casefold(), item[1]["station"].casefold(), item[1]["name"].casefold(), item[0]
+            ))
+        ]}
+
+    @bp.route("/bulk", methods=["GET", "POST"])
+    def bulk_purchase():
+        settings = config()
+        selection = {}
+        keys = []
+        error = None
+        if request.method == "POST":
+            validate_form()
+            selection = {field: request.form.get(field, "") for field in ("county", "constituency", "ward")}
+            options = bulk_options(**selection)
+            keys = sorted(set(request.form.getlist("streams")))
+            email = request.form.get("email", "").strip()
+            phone = normalize_phone(request.form.get("phone", ""))
+            if not keys or any(key not in options for key in keys):
+                error = "Select one or more streams in the chosen constituency or ward."
+            elif not valid_email(email) or not confirmed_email(email):
+                error = "Enter and confirm a valid email address."
+            elif not phone:
+                error = "Enter a valid Kenyan M-PESA number."
+            else:
+                find_assignments(keys)
+                ensure_schema()
+                order_id = secrets.token_hex(16)
+                with db() as conn:
+                    if settings.mode == "sandbox":
+                        conn.execute(
+                            """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
+                               SELECT md5(%s || key),%s,key,%s FROM unnest(%s::text[]) AS streams(key)
+                               ORDER BY key ON CONFLICT (mode,stream_key) DO NOTHING""",
+                            (order_id, settings.mode, email, keys),
+                        )
+                    orders = conn.execute(
+                        """SELECT id,email,state,bulk_order_id FROM terminal_stream_licenses
+                           WHERE mode=%s AND stream_key=ANY(%s) ORDER BY stream_key FOR UPDATE""",
+                        (settings.mode, keys),
+                    ).fetchall()
+                    if len(orders) != len(keys) or any(order["email"].casefold() != email.casefold() for order in orders):
+                        error = "Each selected stream must be available to the same approved email."
+                    elif any(order["state"] not in AVAILABLE_STATES or order["bulk_order_id"] for order in orders):
+                        error = "One or more selected streams are already purchased or have a pending payment. Refresh the list and try again."
+                    if error:
+                        conn.rollback()
+                    else:
+                        conn.execute(
+                            """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email,state,bulk_stream_keys)
+                               VALUES (%s,%s,%s,%s,'starting',%s)""",
+                            (order_id, settings.mode, "bulk:" + order_id, email, keys),
+                        )
+                        conn.execute(
+                            """UPDATE terminal_stream_licenses SET state='starting',bulk_order_id=%s,
+                               checkout_id=NULL,checked_at=NULL
+                               WHERE mode=%s AND stream_key=ANY(%s)""",
+                            (order_id, settings.mode, keys),
+                        )
+                if not error:
+                    request_payment(order_id, phone, settings, PRICE * len(keys), bulk=True)
+                    return redirect(url_for(".checkout", token=signature("invite").dumps(order_id)), code=303)
+        return render_template("stream_licence.html", page="bulk", amount=PRICE,
+                               csrf=form_token(), mode=settings.mode, error=error, selection=selection,
+                               keys=keys, email=request.form.get("email", ""), phone=request.form.get("phone", ""))
 
     @bp.route("/admin", methods=["GET", "POST"])
     def invite():
@@ -437,8 +575,8 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             elif not confirmed_email(email):
                 error = "Enter the same email address in both fields."
             else:
+                ensure_schema()
                 with db() as conn:
-                    conn.execute(SCHEMA)
                     order = conn.execute(
                         """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
                            VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO NOTHING
@@ -461,22 +599,24 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         settings = config()
         order_id = token_id(token, "invite")
         order = load(order_id, settings)
-        row = find_assignment(order["stream_key"])
+        if order["bulk_order_id"]:
+            return redirect(url_for(".checkout", token=signature("invite").dumps(order["bulk_order_id"])), code=303)
+        rows = order_rows(order)
         error = None
         if request.method == "POST":
             validate_form()
             if request.form.get("action") == "status":
                 order = reconcile(order, settings)
-            elif request.form.get("action") == "pay" and order["state"] in AVAILABLE_STATES:
+            elif request.form.get("action") == "pay" and not order["bulk_stream_keys"] and order["state"] in AVAILABLE_STATES:
                 phone = normalize_phone(request.form.get("phone", ""))
                 if not phone:
                     error = "Enter a valid Kenyan M-PESA number."
                 else:
                     start_payment(order_id, phone, settings)
                     return redirect(url_for(".checkout", token=token), code=303)
-        return render_template("stream_licence.html", page="checkout", row=row, order=order,
+        return render_template("stream_licence.html", page="checkout", rows=rows, order=order,
                                purchase_status=STATUS_LABELS.get(order["state"], "Payment under review"),
-                               amount=PRICE, csrf=form_token(), error=error, mode=settings.mode)
+                               amount=order_amount(order), csrf=form_token(), error=error, mode=settings.mode)
 
     @bp.post("/callback/<token>")
     def callback(token):
@@ -486,7 +626,7 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         if isinstance(data, dict):
             body = data.get("Body")
             event = body.get("stkCallback") if isinstance(body, dict) else None
-            if (isinstance(event, dict) and order["checkout_id"]
+            if (isinstance(event, dict) and not order["bulk_order_id"] and order["checkout_id"]
                     and event.get("CheckoutRequestID") == order["checkout_id"]):
                 reconcile(order, settings)
         return {"ResultCode": 0, "ResultDesc": "Accepted"}
@@ -496,11 +636,11 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         settings = config()
         order_id = token_id(token, "claim", max_age=7 * 24 * 3600)
         order = load(order_id, settings)
-        if order["state"] != "paid":
+        if order["state"] != "paid" or order["bulk_order_id"]:
             abort(404)
         if order["claimed_at"]:
             abort(410, "These terminal credentials have already been retrieved.")
-        row = find_assignment(order["stream_key"])
+        rows = order_rows(order)
         credentials = None
         if request.method == "POST":
             validate_form()
@@ -512,11 +652,11 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                 ).fetchone()
                 if not claimed:
                     abort(410, "These terminal credentials have already been retrieved.")
-            credentials = [
+            credentials = [(row, [
                 (role, row[id_field], row[password_field]) if settings.mode == "production"
                 else (role, "SANDBOX", "DEMO ONLY") for role, id_field, password_field in ROLES
-            ]
-        return render_template("stream_licence.html", page="claim", row=row, credentials=credentials,
+            ]) for row in rows]
+        return render_template("stream_licence.html", page="claim", rows=rows, credentials=credentials,
                                csrf=form_token(), mode=settings.mode)
 
     app.register_blueprint(bp)
