@@ -81,7 +81,7 @@
  <h3>Candidate Agents' Certification — Polling Station Stream</h3>
  <p class="cert-statement">We, the undersigned candidate agents, confirm that this is a true copy of the simulated results recorded for this polling station stream.</p>
  <table class="signature-table">
-  <tr><th>Candidate</th><th>Agent Name</th><th>Signature</th><th>Date / Time</th></tr>
+  <tr><th>Candidate</th><th>Assigned Agent</th><th>Signature</th><th>Date / Time</th></tr>
   {% for c in s.candidates %}
   <tr>
    <td>
@@ -92,7 +92,7 @@
      <div>{{c.name}}{% if c.candidate_id %}<br><small>{{c.candidate_id}}</small>{% endif %}</div>
     </div>
    </td>
-   <td class="signature-space"></td>
+   <td>{% if c.agent %}{{c.agent.full_name}}<br>ID: {{c.agent.national_id}}<br>Phone: {{c.agent.phone}}{% else %}{{c.agent_status}}{% endif %}</td>
    <td class="signature-space"></td>
    <td class="signature-space"></td>
   </tr>

@@ -16,7 +16,7 @@ from xml.etree import ElementTree as ET
 from xhtml2pdf import pisa
 from zoneinfo import ZoneInfo
 from itsdangerous import URLSafeSerializer, URLSafeTimedSerializer, BadSignature
-from flask import Flask, render_template, request, redirect, url_for, session, Response, jsonify, send_file, g, stream_with_context, make_response, flash
+from flask import Flask, render_template, request, redirect, url_for, session, Response, jsonify, send_file, g, stream_with_context, make_response, flash, abort
 from markupsafe import escape
 try:
  from whitenoise import WhiteNoise
@@ -90,7 +90,7 @@ SMTP_FROM_EMAIL=os.getenv("SMTP_FROM_EMAIL",SMTP_USERNAME).strip()
 SMTP_FROM_NAME=os.getenv("SMTP_FROM_NAME","ODM Training Tally Reports").strip()
 SMTP_USE_TLS=os.getenv("SMTP_USE_TLS","true").strip().lower() not in ("0","false","no")
 SMTP_USE_SSL=os.getenv("SMTP_USE_SSL","false").strip().lower() in ("1","true","yes")
-TALLY_REPORT_FORMAT_VERSION="V23.223"
+TALLY_REPORT_FORMAT_VERSION="V23.223-agent-roster"
 
 ELECTIONS=[
  ("governor","Governor",6),("senator","Senator",6),
@@ -856,8 +856,8 @@ def _candidate_catalog_key_lock(cache_key):
  with _CANDIDATE_CATALOG_CACHE_LOCK:
   return _CANDIDATE_CATALOG_KEY_LOCKS.setdefault(cache_key,threading.Lock())
 
-def candidate_portal_catalog(geo):
- party_code=str(active_party_brand().get("code") or "ODM").strip().upper()
+def candidate_portal_catalog(geo, party_code=None):
+ party_code=str(party_code or active_party_brand().get("code") or "ODM").strip().upper()
  cache_key=(party_code,)+tuple(norm_key(geo.get(k,"")) for k in ("county","constituency","ward"))
  now=time.monotonic()
  cached=_CANDIDATE_CATALOG_CACHE.get(cache_key)
@@ -3703,7 +3703,7 @@ def open_stream():
  defer_opening_report_deposit({
   "session_date":today_iso(),"county":str(agent.get("county") or "").strip(),
   "constituency":str(agent.get("constituency") or "").strip(),"ward":str(agent.get("ward") or "").strip(),
-  "poll_station":ps,"stream":st,"opened_at":now,
+  "poll_station":ps,"stream":st,"opened_at":now,"poll_station_code":agent.get("poll_station_code",""),
   "opening_precast_voters":precast,
   "opening_lat":opening_lat,"opening_lon":opening_lon,"opening_accuracy":opening_accuracy
  })
@@ -3983,11 +3983,55 @@ def paper_tally():
                         existing=existing,csrf_token=csrf,error=error,
                         paper_voter_limit=paper_voter_limit)
 
+def populate_report_agents(geo, candidates, party_code=None):
+ """Attach the verified station roster to certification rows by public candidate ID."""
+ candidates=list(candidates)
+ if not candidates:
+  return
+ roster={}
+ status="No agent assigned"
+ try:
+  if not CANDIDATE_PORTAL_BASE_URL or not CANDIDATE_ELIGIBILITY_TOKEN:
+   raise RuntimeError("Candidate Portal service connection is not configured.")
+  params={field:geo.get(field,"") for field in
+          ("county","constituency","ward","poll_station","poll_station_code")}
+  params["party_code"]=party_code or active_report_party_code()
+  response=requests.get(
+   f"{CANDIDATE_PORTAL_BASE_URL}/api/internal/station-agents",params=params,
+   headers={"Authorization":"Bearer "+CANDIDATE_ELIGIBILITY_TOKEN},
+   timeout=(2,5),allow_redirects=False,
+  )
+  response.raise_for_status()
+  payload=response.json()
+  if not isinstance(payload,dict) or payload.get("ok") is not True or not isinstance(payload.get("agents"),dict):
+   raise ValueError("Invalid agent roster response.")
+  roster=payload["agents"]
+ except (RuntimeError, ValueError, requests.RequestException):
+  status="Agent roster unavailable"
+  app.logger.warning("Could not load station agent roster for %s",geo.get("poll_station"),exc_info=True)
+ for candidate in candidates:
+  agent=roster.get(candidate["candidate_id"])
+  candidate["agent"]=agent
+  candidate["agent_status"]=status
+
+
+def opening_report_agent_rows(geo,catalog,party_code=None):
+ positions=[{"key":key,"title":title,"candidates":catalog.get(key,[])}
+            for key,title,_slots in ELECTIONS]
+ populate_report_agents(geo,(candidate for pos in positions for candidate in pos["candidates"]),party_code)
+ return positions
+
+
 @app.get("/stream/report")
 def stream_report():
  ps=request.args.get("poll_station","").strip(); st=request.args.get("stream","").strip()
  report_lock=signed_terminal_cookie_lock()
- report_date=report_lock.get("session_date") if report_lock and report_lock.get("poll_station")==ps and report_lock.get("stream")==st else None
+ if not report_lock:
+  report_lock=closed_stream_cookie()
+ assigned=report_lock and report_lock.get("poll_station")==ps and report_lock.get("stream")==st
+ if not assigned and not repository_admin_logged_in():
+  abort(403)
+ report_date=report_lock.get("session_date") if assigned else None
  row=stream_session(ps,st,report_date)
  if not row:return redirect(url_for("stream_control",poll_station=ps,stream=st))
  if row["opening_precast_voters"] is None:
@@ -4005,6 +4049,7 @@ def stream_report():
   "constituency":row["constituency"] or "",
   "ward":row["ward"] or "",
   "poll_station":row["poll_station"] or "",
+  "poll_station_code":row["poll_station_code"] or "",
   "stream":row["stream"] or ""
  }
 
@@ -4015,15 +4060,14 @@ def stream_report():
   catalog={k:[] for k,_,_ in ELECTIONS}
   candidate_error=f"Registered candidate names could not be loaded from the Candidate Registration Portal: {exc}"
 
- position_rows=[{"key":key,"title":title,"candidates":catalog.get(key,[])}
-                for key,title,_slots in ELECTIONS]
+ position_rows=opening_report_agent_rows(geo,catalog)
 
  # Idempotent safety retry: opening normally deposits in the background as
  # soon as it succeeds. Viewing the certificate repairs a transient repository
  # failure without producing a duplicate row.
  defer_opening_report_deposit({key:row[key] for key in (
   "session_date","county","constituency","ward","poll_station","stream",
-  "opened_at","opening_precast_voters","opening_lat","opening_lon","opening_accuracy"
+  "opened_at","opening_precast_voters","opening_lat","opening_lon","opening_accuracy","poll_station_code"
  )})
 
  return render_template("stream_report.html",row=row,
@@ -4032,7 +4076,7 @@ def stream_report():
   open_ok=time_status(row["opened_at"],VOTING_OPEN_TIME),
   opening_check=opening_time_check(row["opened_at"],VOTING_OPEN_TIME),
   position_rows=position_rows,
-  candidate_error=candidate_error)
+  candidate_error=candidate_error),200,{"Cache-Control":"private, no-store"}
 
 def voting_stream_ready():
  lock=terminal_lock()
@@ -5865,7 +5909,8 @@ def tallies():
    "station_registered_total":station_registered_total,
    "streams":stream_summary,"stations":station_summary})
 
- return render_template("tallies.html",sections=tally_sections)
+ populate_report_agents(dict(report_ref,poll_station_code=report_station_code),(candidate for section in tally_sections for candidate in section["candidates"]))
+ return render_template("tallies.html",sections=tally_sections),200,{"Cache-Control":"private, no-store"}
 
 
 def _pdf_plain_html(value):
@@ -5976,7 +6021,7 @@ def render_tally_pdf_reportlab(report_html, ref=None):
    story.extend([Paragraph("Report Generation Details",section_style),meta_table,Spacer(1,3*mm)])
 
  candidate_match=re.search(r'<table class="candidate-tally-table"[^>]*>(.*?)</table>',source,flags=re.I|re.S)
- candidate_rows=[];candidate_names=[]
+ candidate_rows=[]
  photo_deadline=time.monotonic()+4.0
  if candidate_match:
   parsed=_pdf_table_rows(candidate_match.group(1))
@@ -5988,7 +6033,6 @@ def render_tally_pdf_reportlab(report_html, ref=None):
    if len(values)<5:continue
    photo_match=re.search(r'<img\b[^>]*src=["\']([^"\']+)',row[1][1],flags=re.I)
    photo=_pdf_photo(photo_match.group(1),photo_deadline) if photo_match else None
-   name=values[2];candidate_names.append(name)
    candidate_rows.append([Paragraph(str(escape(values[0])),body_style),photo or Paragraph("No photo",small_style),Paragraph(str(escape(name)),body_style),Paragraph(str(escape(values[3])),body_style),Paragraph(str(escape(values[4])),body_style)])
  if candidate_rows:
   tally=Table(candidate_rows,colWidths=[13*mm,23*mm,91*mm,23*mm,28*mm],repeatRows=1)
@@ -6012,9 +6056,16 @@ def render_tally_pdf_reportlab(report_html, ref=None):
  story.append(PageBreak())
  story.append(Paragraph("Candidate Agents' Certification — Polling Station Stream",title_style))
  story.append(Paragraph("We, the undersigned candidate agents, confirm that this is a true copy of the simulated results recorded for this polling station stream.",body_style))
- cert_rows=[[Paragraph("Candidate",header_style),Paragraph("Agent Name",header_style),Paragraph("Signature",header_style),Paragraph("Date / Time",header_style)]]
- for name in candidate_names:cert_rows.append([Paragraph(str(escape(name)),small_style),"","",""])
- certification=Table(cert_rows,colWidths=[65*mm,42*mm,38*mm,35*mm],repeatRows=1,rowHeights=[8*mm]+[16*mm]*len(candidate_names))
+ cert_rows=[[Paragraph(label,header_style) for label in
+             ("Candidate","Assigned Agent","Signature","Date / Time")]]
+ signature_table=re.search(r'<table class="signature-table"[^>]*>(.*?)</table>',source,flags=re.I|re.S)
+ if signature_table:
+  for row in _pdf_table_rows(signature_table.group(1))[1:]:
+   if len(row)==4:
+    agent_lines=[_pdf_plain_html(line) for line in re.split(r"<br\s*/?>",row[1][1],flags=re.I)]
+    agent_text="<br/>".join(str(escape(line)) for line in agent_lines if line)
+    cert_rows.append([Paragraph(str(escape(row[0][0])),small_style),Paragraph(agent_text,small_style),"",""])
+ certification=Table(cert_rows,colWidths=[65*mm,52*mm,33*mm,30*mm],repeatRows=1,minRowHeights=[8*mm]+[16*mm]*(len(cert_rows)-1))
  certification.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#111111")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),0.5,colors.HexColor("#888888")),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("TOPPADDING",(0,0),(-1,-1),4),("BOTTOMPADDING",(0,0),(-1,-1),4)]))
  story.extend([Spacer(1,3*mm),certification,Spacer(1,7*mm),Paragraph("<b>Presiding Officer</b> &nbsp;&nbsp; Name: __________________________ &nbsp;&nbsp; Signature: ____________________ &nbsp;&nbsp; Date/Time: __________________",body_style),Spacer(1,7*mm),Paragraph("<b>Returning Officer</b> &nbsp;&nbsp; Name: __________________________ &nbsp;&nbsp; Signature: ____________________ &nbsp;&nbsp; Date/Time: __________________",body_style)])
  document.build(story)
@@ -9947,14 +9998,18 @@ def render_opening_report_pdf(row,position_rows):
   Paragraph(certification,small_style)])
  for position in position_rows:
   story.append(Paragraph(str(escape(position.get("title") or "")),heading_style))
-  rows=[["Candidate","Agent Name","Signature","Date / Time"]]
+  rows=[["Candidate","Assigned Agent","Signature","Date / Time"]]
   candidates=position.get("candidates") or []
   if candidates:
    for candidate in candidates:
-    rows.append([Paragraph(str(escape(candidate.get("name") or "Unnamed candidate")),small_style),"","",""])
+    agent=candidate.get("agent")
+    lines=[agent["full_name"],"ID: "+agent["national_id"],"Phone: "+agent["phone"]] if agent else [
+     candidate.get("agent_status","Agent roster unavailable")]
+    details=Paragraph("<br/>".join(str(escape(line)) for line in lines),small_style)
+    rows.append([Paragraph(str(escape(candidate.get("name") or "Unnamed candidate")),small_style),details,"",""])
   else:
    rows.append([Paragraph("No active registered candidate found for this electoral area.",small_style),"","",""])
-  table=Table(rows,colWidths=[58*mm,43*mm,39*mm,41*mm],repeatRows=1,rowHeights=[7*mm]+[12*mm]*(len(rows)-1))
+  table=Table(rows,colWidths=[58*mm,53*mm,35*mm,35*mm],repeatRows=1,minRowHeights=[7*mm]+[14*mm]*(len(rows)-1))
   table.setStyle(TableStyle([
    ("GRID",(0,0),(-1,-1),0.5,colors.HexColor("#777777")),
    ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#efefef")),
@@ -9975,16 +10030,15 @@ def deposit_opening_report_snapshot(snapshot):
  """Create/update one opening certificate in the shared PostgreSQL archive."""
  if not DATABASE_URL:
   raise RuntimeError("Central opening-report repository requires DATABASE_URL.")
- geo={key:str(snapshot.get(key) or "") for key in ("county","constituency","ward","poll_station","stream")}
+ geo={key:str(snapshot.get(key) or "") for key in ("county","constituency","ward","poll_station","stream","poll_station_code")}
  party_code=str(snapshot.get("party_code") or active_report_party_code()).strip().upper()
  if party_code not in {"ODM","UDA"}:party_code="ODM"
  try:
-  catalog=candidate_portal_catalog(geo)
+  catalog=candidate_portal_catalog(geo,party_code)
  except Exception as exc:
   app.logger.warning("Candidate catalogue unavailable while depositing opening report: %s",exc)
   catalog={k:[] for k,_,_ in ELECTIONS}
- position_rows=[{"key":key,"title":title,"candidates":catalog.get(key,[])}
-                for key,title,_slots in ELECTIONS]
+ position_rows=opening_report_agent_rows(geo,catalog,party_code)
  pdf=render_opening_report_pdf(snapshot,position_rows)
  safe=lambda value:re.sub(r"[^A-Za-z0-9_-]+","_",str(value or "")).strip("_") or "unknown"
  filename=(f"{party_code}_Opening_Report_{safe(snapshot.get('county'))}_{safe(snapshot.get('constituency'))}_"
@@ -10055,14 +10109,13 @@ def email_opening_report():
   return jsonify({"ok":False,"error":"The voting stream has not been opened, so an opening report is unavailable."}),409
  if not SMTP_HOST or not SMTP_FROM_EMAIL:
   return jsonify({"ok":False,"error":"Email is not configured on the server. Set the SMTP environment variables in Render."}),503
- geo={key:(row[key] or "") for key in ("county","constituency","ward","poll_station","stream")}
+ geo={key:(row[key] or "") for key in ("county","constituency","ward","poll_station","stream","poll_station_code")}
  try:
   catalog=candidate_portal_catalog(geo)
  except Exception as exc:
   app.logger.warning("Candidate catalogue unavailable for emailed opening report: %s",exc)
   catalog={k:[] for k,_,_ in ELECTIONS}
- position_rows=[{"key":key,"title":title,"candidates":catalog.get(key,[])}
-                for key,title,_slots in ELECTIONS]
+ position_rows=opening_report_agent_rows(geo,catalog)
  try:
   pdf_bytes=render_opening_report_pdf(row,position_rows)
  except Exception as exc:

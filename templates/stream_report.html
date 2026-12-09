@@ -36,11 +36,11 @@
 <div class="signature-section">
 <h3>{{position.title}}</h3>
 <table class="agent-sign-table">
-<tr><th>Candidate</th><th>Agent Name</th><th>Signature</th><th>Date / Time</th></tr>
+<tr><th>Candidate</th><th>Assigned Agent</th><th>Signature</th><th>Date / Time</th></tr>
 {% for candidate in position.candidates %}
 <tr>
  <td><b>{{candidate.name}}</b></td>
- <td class=sig></td>
+ <td>{% if candidate.agent %}{{candidate.agent.full_name}}<br>ID: {{candidate.agent.national_id}}<br>Phone: {{candidate.agent.phone}}{% else %}{{candidate.agent_status}}{% endif %}</td>
  <td class=sig></td>
  <td class=sig></td>
 </tr>
