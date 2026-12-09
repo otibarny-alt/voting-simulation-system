@@ -4177,12 +4177,17 @@ def start():
  session["entrance_approval_checked"]=True
  session["entrance_approval"]=entrance_approval
  session["geo"]=geo
- return render_template("member_verify.html",member=member,geo=geo,station_match=station_match,entrance_approval_confirmed=True,entrance_approval=entrance_approval)
+ return begin_verified_ballot()
 
 @app.post("/membership/confirm")
 @agent_access_required
 @electronic_ballot_required
 def confirm_member():
+ return begin_verified_ballot()
+
+
+def begin_verified_ballot():
+ """Claim entrance approval before redirecting to the first ballot."""
  if not session.get("membership_verified") or not session.get("pending_voter_id"):
   return redirect(url_for("home"))
  if not session.get("membership_station_match"):
