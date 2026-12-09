@@ -1585,7 +1585,12 @@ def already_voted_message(national_id,poll_station="",stream="",include_prefix=T
  message=f"ID No {national_id} has already voted at {polling_location_label(poll_station,stream)} and cannot be admitted again."
  return f"VOTING NOT ALLOWED: {message}" if include_prefix else message
 
-def entrance_approval_status(national_id,poll_station):
+def approval_matches_stream(approval,poll_station,stream):
+ return bool(stream and approval.get("consumed_stream")==stream
+             and station_key(approval.get("consumed_station"))==station_key(poll_station))
+
+
+def entrance_approval_status(national_id,poll_station,stream):
  init_voter_access_db()
  with central_control_db() as conn:
   with conn.cursor() as cur:
@@ -1609,8 +1614,8 @@ def entrance_approval_status(national_id,poll_station):
                  f"{polling_location_label(voted_station)}, is already marked as Voted, "
                  "and cannot access the electronic Voting Terminal."),None
   return False,already_voted_message(national_id,voted_station,row.get("consumed_stream"),include_prefix=False),None
- if row.get("consumed_at"):
-  return False,"This entrance approval has already been used by a voting terminal.",None
+ if row.get("consumed_at") and not approval_matches_stream(row,poll_station,stream):
+  return False,"This entrance approval is assigned to a different voting stream. Return to the original stream.",None
  if not row.get("approval_valid"):
   return False,f"Entrance approval has expired. Ask the entrance official to verify the voter again (approval lasts {ENTRANCE_APPROVAL_MINUTES} minutes).",None
  if station_key(row.get("polling_station"))!=station_key(poll_station):
@@ -1627,8 +1632,18 @@ def consume_entrance_approval(national_id,poll_station,stream):
  init_voter_access_db()
  with central_control_db() as conn:
   with conn.cursor() as cur:
+   # Serialize against the final ballot transaction and paper voting.
+   cur.execute("""INSERT INTO voter_status(election_id,national_id)
+                  VALUES(%s,%s) ON CONFLICT(election_id,national_id) DO NOTHING""",
+               (ELECTION_ID,national_id))
+   cur.execute("""SELECT voted_at,voted_at_station FROM voter_status
+                  WHERE election_id=%s AND national_id=%s FOR UPDATE""",
+               (ELECTION_ID,national_id))
+   status=cur.fetchone()
+   if status and status.get("voted_at"):
+    return False,already_voted_message(national_id,status.get("voted_at_station") or poll_station,include_prefix=False)
    cur.execute("""
-    SELECT polling_station,consumed_at,
+    SELECT polling_station,consumed_at,consumed_station,consumed_stream,
            (approved_at >= NOW() - (%s * INTERVAL '1 minute')) AS approval_valid
     FROM voter_admission_approvals
     WHERE election_id=%s AND national_id=%s
@@ -1637,12 +1652,14 @@ def consume_entrance_approval(national_id,poll_station,stream):
    row=cur.fetchone()
    if not row:
     return False,"Entrance approval not found."
-   if row.get("consumed_at"):
-    return False,"Entrance approval has already been used."
    if not row.get("approval_valid"):
     return False,"Entrance approval expired before ballot access. Return to the entrance official."
    if station_key(row.get("polling_station"))!=station_key(poll_station):
     return False,"Entrance approval belongs to a different polling station."
+   if row.get("consumed_at"):
+    if approval_matches_stream(row,poll_station,stream):
+     return True,"Unsubmitted ballot may restart on its original stream."
+    return False,"This entrance approval is assigned to a different voting stream. Return to the original stream."
    cur.execute("""
     UPDATE voter_admission_approvals
     SET consumed_at=NOW(),consumed_station=%s,consumed_stream=%s
@@ -4157,7 +4174,7 @@ def start():
   return render_template("verify.html",error=already_voted_message(voter,previous["poll_station"],previous["stream"]))
 
  try:
-  entrance_ok,entrance_message,entrance_approval=entrance_approval_status(voter,geo.get("poll_station",""))
+  entrance_ok,entrance_message,entrance_approval=entrance_approval_status(voter,geo.get("poll_station",""),geo.get("stream",""))
  except Exception as e:
   return render_template("verify.html",stream_ready=True,stream_row=ss,error=f"Unable to check entrance approval: {e}")
  if not entrance_ok:
