@@ -4606,18 +4606,42 @@ def _certified_dashboard_snapshot(election):
                     ORDER BY LOWER(TRIM(county)),LOWER(TRIM(constituency)),
                       LOWER(TRIM(ward)),LOWER(TRIM(poll_station)),LOWER(TRIM(stream)),
                       certified_at DESC,session_date DESC
+                   ), certified_votes AS (
+                    SELECT t.session_date,s.election,t.county,t.constituency,t.ward,t.poll_station,t.stream,
+                           t.candidate_id,MAX(t.candidate_name) AS candidate_name,SUM(t.votes) AS n
+                    FROM simulation_certified_stream_tallies t
+                    JOIN latest_streams s
+                      ON t.session_date=s.session_date AND t.election=s.election
+                     AND t.county=s.county AND t.constituency=s.constituency AND t.ward=s.ward
+                     AND t.poll_station=s.poll_station AND t.stream=s.stream
+                    GROUP BY t.session_date,s.election,t.county,t.constituency,t.ward,t.poll_station,
+                             t.stream,t.candidate_id
+                   ), source_votes AS (
+                    SELECT e.session_date,e.county,e.constituency,e.ward,e.poll_station,e.stream,e.candidate_id,
+                           COUNT(*) AS electronic_votes,0 AS paper_votes
+                    FROM simulation_dashboard_vote_events e
+                    JOIN latest_streams s USING (session_date,county,constituency,ward,poll_station,stream)
+                    WHERE LOWER(e.election)=ANY(%s)
+                    GROUP BY e.session_date,e.county,e.constituency,e.ward,e.poll_station,e.stream,e.candidate_id
+                    UNION ALL
+                    SELECT p.session_date,p.county,p.constituency,p.ward,p.poll_station,p.stream,p.candidate_id,
+                           0 AS electronic_votes,SUM(p.paper_votes) AS paper_votes
+                    FROM simulation_paper_vote_tallies p
+                    JOIN latest_streams s USING (session_date,county,constituency,ward,poll_station,stream)
+                    WHERE LOWER(p.election)=ANY(%s)
+                    GROUP BY p.session_date,p.county,p.constituency,p.ward,p.poll_station,p.stream,p.candidate_id
+                   ), method_totals AS (
+                    SELECT session_date,county,constituency,ward,poll_station,stream,candidate_id,
+                           SUM(electronic_votes) AS electronic_votes,SUM(paper_votes) AS paper_votes
+                    FROM source_votes GROUP BY session_date,county,constituency,ward,poll_station,stream,candidate_id
                    )
-                   SELECT t.county,t.constituency,t.ward,t.poll_station,t.stream,
-                          t.candidate_id,MAX(t.candidate_name) AS candidate_name,
-                          SUM(t.votes) AS n
-                   FROM simulation_certified_stream_tallies t
-                   JOIN latest_streams s
-                     ON t.session_date=s.session_date AND t.election=s.election
-                    AND t.county=s.county AND t.constituency=s.constituency
-                    AND t.ward=s.ward AND t.poll_station=s.poll_station
-                    AND t.stream=s.stream
-                   GROUP BY t.county,t.constituency,t.ward,t.poll_station,
-                            t.stream,t.candidate_id""",(list(aliases),))
+                   SELECT t.*,CASE WHEN t.n=COALESCE(m.electronic_votes+m.paper_votes,0)
+                                   THEN COALESCE(m.electronic_votes,0) END AS electronic_votes,
+                              CASE WHEN t.n=COALESCE(m.electronic_votes+m.paper_votes,0)
+                                   THEN COALESCE(m.paper_votes,0) END AS paper_votes
+                   FROM certified_votes t LEFT JOIN method_totals m
+                     USING (session_date,county,constituency,ward,poll_station,stream,candidate_id)""",
+                (list(aliases),list(aliases),list(aliases)))
     rows=list(cur.fetchall())
     if not rows:
      return None
@@ -4699,14 +4723,15 @@ def _persistent_dashboard_snapshot(election):
   with lock_db() as conn:
    with conn.cursor() as cur:
     cur.execute("""WITH combined AS (
-      SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n
+      SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS electronic_votes,0 AS paper_votes
       FROM simulation_dashboard_vote_events WHERE session_date=%s AND LOWER(election)=ANY(%s)
       GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name
       UNION ALL
-      SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,SUM(paper_votes) AS n
+      SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,0 AS electronic_votes,SUM(paper_votes) AS paper_votes
       FROM simulation_paper_vote_tallies WHERE session_date=%s AND LOWER(election)=ANY(%s)
       GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name)
-     SELECT county,constituency,ward,poll_station,stream,candidate_id,MAX(candidate_name) AS candidate_name,SUM(n) AS n
+     SELECT county,constituency,ward,poll_station,stream,candidate_id,MAX(candidate_name) AS candidate_name,
+       SUM(electronic_votes+paper_votes) AS n,SUM(electronic_votes) AS electronic_votes,SUM(paper_votes) AS paper_votes
      FROM combined GROUP BY county,constituency,ward,poll_station,stream,candidate_id
     """,(session_date,list(aliases),session_date,list(aliases)))
     rows=cur.fetchall()
@@ -4727,14 +4752,15 @@ def _persistent_dashboard_snapshot(election):
      if latest_date:
       session_date=str(latest_date)
       cur.execute("""WITH combined AS (
-       SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n
+       SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS electronic_votes,0 AS paper_votes
        FROM simulation_dashboard_vote_events WHERE session_date=%s AND LOWER(election)=ANY(%s)
        GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name
        UNION ALL
-       SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,SUM(paper_votes) AS n
+       SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,0 AS electronic_votes,SUM(paper_votes) AS paper_votes
        FROM simulation_paper_vote_tallies WHERE session_date=%s AND LOWER(election)=ANY(%s)
        GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name)
-       SELECT county,constituency,ward,poll_station,stream,candidate_id,MAX(candidate_name) AS candidate_name,SUM(n) AS n
+       SELECT county,constituency,ward,poll_station,stream,candidate_id,MAX(candidate_name) AS candidate_name,
+       SUM(electronic_votes+paper_votes) AS n,SUM(electronic_votes) AS electronic_votes,SUM(paper_votes) AS paper_votes
        FROM combined GROUP BY county,constituency,ward,poll_station,stream,candidate_id
       """,(session_date,list(aliases),session_date,list(aliases)))
       rows=cur.fetchall()
@@ -4828,6 +4854,36 @@ def party_candidate_id_matches(candidate_id,party_code):
  # to the historical ODM dataset and remain visible under ODM.
  return cid.startswith("UDA-") if party_code=="UDA" else not cid.startswith("UDA-")
 
+def add_candidate_vote_methods(stream,candidate_id,row):
+ methods=stream.setdefault("candidate_vote_methods",{})
+ previous=methods.get(candidate_id,(0,0))
+ electronic,paper=row["electronic_votes"],row["paper_votes"]
+ if previous is None or electronic is None or paper is None:
+  methods[candidate_id]=None
+ else:
+  methods[candidate_id]=(previous[0]+int(electronic),previous[1]+int(paper))
+
+
+def dashboard_vote_methods(payload):
+ """Summarize provenance only where it reconciles with the displayed total."""
+ streams=payload.get("streams") or []
+ totals=payload.setdefault("totals",{})
+ for stream in streams:
+  methods=stream.pop("candidate_vote_methods",{})
+  votes=stream.get("candidate_votes") or {}
+  parts=[methods.get(cid) for cid,n in votes.items() if int(n or 0)>0]
+  electronic=sum(p[0] for p in parts if p is not None)
+  paper=sum(p[1] for p in parts if p is not None)
+  total=int(stream.get("candidate_selections") or 0)
+  known=all(p is not None for p in parts) and electronic+paper==total
+  stream.update(electronic_votes_cast=electronic if known else None,
+                paper_votes_cast=paper if known else None,total_votes_cast=total)
+ for key in ("electronic_votes_cast","paper_votes_cast"):
+  totals[key]=sum(stream[key] for stream in streams) if all(stream[key] is not None for stream in streams) else None
+ totals["total_votes_cast"]=int(totals.get("candidate_selections") or 0)
+ return payload
+
+
 def party_scoped_dashboard_payload(payload,party_code):
  """Return one party's results without mixing the other party's candidates.
 
@@ -4848,7 +4904,7 @@ def party_scoped_dashboard_payload(payload,party_code):
   if not original_votes and (tagged or "ODM")!=party_code:continue
   item["party_code"]=tagged or ("UDA" if any(str(cid).upper().startswith("UDA-") for cid in matched) else "ODM")
   item["candidate_votes"]=matched
-  for field in ("candidate_names","candidate_counties","candidate_constituencies","candidate_wards"):
+  for field in ("candidate_names","candidate_counties","candidate_constituencies","candidate_wards","candidate_vote_methods"):
    if isinstance(item.get(field),dict):item[field]={cid:v for cid,v in item[field].items() if cid in matched}
   item["candidate_selections"]=sum(int(v or 0) for v in matched.values())
   scoped_streams.append(item)
@@ -4858,7 +4914,7 @@ def party_scoped_dashboard_payload(payload,party_code):
  totals["skipped"]=sum(int(s.get("skipped") or 0) for s in scoped_streams)
  totals["participants"]=sum(int(s.get("participants") or 0) for s in scoped_streams)
  result["totals"]=totals
- return result
+ return dashboard_vote_methods(result)
 
 # Very short cache for the gubernatorial feed. This prevents several dashboard browser
 # requests from repeating the same PostgreSQL aggregation at the same moment.
@@ -4918,7 +4974,7 @@ def _build_woman_rep_dashboard_payload():
   aliases=dashboard_election_aliases("woman_rep")
   marks=','.join('?' for _ in aliases)
   rows=c.execute(f"""
-   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n
+   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n,COUNT(*) AS electronic_votes,0 AS paper_votes
    FROM demo_votes
    WHERE LOWER(election) IN ({marks})
    GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name
@@ -4962,6 +5018,7 @@ def _build_woman_rep_dashboard_payload():
   item["candidate_names"][cid]=(r["candidate_name"] or cid)
   item["candidate_counties"][cid]=county
   item["candidate_selections"]+=n
+  add_candidate_vote_methods(item,cid,r)
   candidate_totals[cid]=candidate_totals.get(cid,0)+n
   if county:
    candidate_counties[cid]=county
@@ -5049,7 +5106,7 @@ def api_dashboard_president():
  now_ts=time.time()
  cached=_PRES_DASHBOARD_CACHE.get("payload")
  if cached is not None and now_ts-float(_PRES_DASHBOARD_CACHE.get("at") or 0)<PRES_DASHBOARD_CACHE_SECONDS:
-  return jsonify(with_current_registered_metadata(cached))
+  return jsonify(dashboard_vote_methods(with_current_registered_metadata(cached)))
 
  # Prefer the persistent anonymous PostgreSQL mirror so dashboard totals survive
  # Render deploys/restarts and reflect the current simulation across workers/devices.
@@ -5078,7 +5135,7 @@ def api_dashboard_president():
  else:
   c=con()
   rows=c.execute("""
-   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n
+   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n,COUNT(*) AS electronic_votes,0 AS paper_votes
    FROM demo_votes
    WHERE election='president'
    GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name
@@ -5119,6 +5176,7 @@ def api_dashboard_president():
   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
   item["candidate_names"][cid]=(r["candidate_name"] or cid)
   item["candidate_selections"]+=n
+  add_candidate_vote_methods(item,cid,r)
   candidate_totals[cid]=candidate_totals.get(cid,0)+n
   item["participants"]+=n
   participants_total+=n
@@ -5186,7 +5244,7 @@ def api_dashboard_president():
  with _PRES_DASHBOARD_CACHE_LOCK:
   _PRES_DASHBOARD_CACHE["payload"]=payload
   _PRES_DASHBOARD_CACHE["at"]=time.time()
- return jsonify(payload)
+ return jsonify(dashboard_vote_methods(copy.deepcopy(payload)))
 @app.get("/api/dashboard/governor")
 def api_dashboard_governor():
  """
@@ -5228,7 +5286,7 @@ def api_dashboard_governor():
  else:
   c=con()
   rows=c.execute("""
-   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n
+   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n,COUNT(*) AS electronic_votes,0 AS paper_votes
    FROM demo_votes
    WHERE election='governor'
    GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name
@@ -5269,6 +5327,7 @@ def api_dashboard_governor():
   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
   item["candidate_names"][cid]=(r["candidate_name"] or cid)
   item["candidate_selections"]+=n
+  add_candidate_vote_methods(item,cid,r)
   candidate_totals[cid]=candidate_totals.get(cid,0)+n
   item["participants"]+=n
   participants_total+=n
@@ -5383,7 +5442,7 @@ def api_dashboard_senator():
  else:
   c=con()
   rows=c.execute("""
-   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n
+   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n,COUNT(*) AS electronic_votes,0 AS paper_votes
    FROM demo_votes
    WHERE election='senator'
    GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name
@@ -5424,6 +5483,7 @@ def api_dashboard_senator():
   item["candidate_votes"][cid]=item["candidate_votes"].get(cid,0)+n
   item["candidate_names"][cid]=(r["candidate_name"] or cid)
   item["candidate_selections"]+=n
+  add_candidate_vote_methods(item,cid,r)
   candidate_totals[cid]=candidate_totals.get(cid,0)+n
   item["participants"]+=n
   participants_total+=n
@@ -5519,7 +5579,7 @@ def _build_mna_dashboard_payload():
  else:
   c=con()
   rows=c.execute("""
-   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n
+   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n,COUNT(*) AS electronic_votes,0 AS paper_votes
    FROM demo_votes WHERE election='mna'
    GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name
    ORDER BY county,constituency,ward,poll_station,stream,candidate_name
@@ -5556,6 +5616,7 @@ def _build_mna_dashboard_payload():
   item["candidate_counties"][cid]=county
   item["candidate_constituencies"][cid]=constituency
   item["candidate_selections"]+=n
+  add_candidate_vote_methods(item,cid,r)
   candidate_totals[cid]=candidate_totals.get(cid,0)+n
   if county: candidate_counties[cid]=county
   if constituency: candidate_constituencies[cid]=constituency
@@ -5636,7 +5697,7 @@ def _build_mca_dashboard_payload():
  else:
   c=con()
   rows=c.execute("""
-   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n
+   SELECT county,constituency,ward,poll_station,stream,candidate_id,candidate_name,COUNT(*) AS n,COUNT(*) AS electronic_votes,0 AS paper_votes
    FROM demo_votes WHERE election='mca'
    GROUP BY county,constituency,ward,poll_station,stream,candidate_id,candidate_name
    ORDER BY county,constituency,ward,poll_station,stream,candidate_name
@@ -5669,6 +5730,7 @@ def _build_mca_dashboard_payload():
   item["candidate_constituencies"][cid]=constituency
   item["candidate_wards"][cid]=ward
   item["candidate_selections"]+=n
+  add_candidate_vote_methods(item,cid,r)
   candidate_totals[cid]=candidate_totals.get(cid,0)+n
   if county:candidate_counties[cid]=county
   if constituency:candidate_constituencies[cid]=constituency
