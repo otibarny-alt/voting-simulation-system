@@ -4,6 +4,8 @@
   const list = document.getElementById("bulk-stream-list");
   const status = document.getElementById("bulk-status");
   const retry = document.getElementById("reload-bulk");
+  const checkAll = document.getElementById("bulk-check-all");
+  const clearAll = document.getElementById("bulk-clear-all");
   const submit = document.getElementById("bulk-pay");
   const total = document.getElementById("bulk-total");
   const saved = JSON.parse(form.dataset.selection);
@@ -13,8 +15,13 @@
   let blocked = false;
   let retryAction;
 
+  const availableStreams = () => Array.from(list.querySelectorAll('input[name="streams"]:enabled'));
+
   function updateTotal() {
-    const count = list.querySelectorAll("input:checked").length;
+    const streams = availableStreams();
+    const count = streams.filter(stream => stream.checked).length;
+    checkAll.disabled = blocked || count === streams.length;
+    clearAll.disabled = blocked || count === 0;
     const amount = "KES " + (price * count).toLocaleString("en-KE");
     total.textContent = count + (count === 1 ? " stream selected · " : " streams selected · ") + amount;
     submit.textContent = count ? "Send " + amount + " M-PESA prompt" : "Send M-PESA prompt";
@@ -118,6 +125,14 @@
   constituency.addEventListener("change", () => update("constituency"));
   ward.addEventListener("change", () => update("ward"));
   retry.addEventListener("click", () => retryAction());
+  function setAllStreams(checked) {
+    if (blocked) return;
+    for (const stream of availableStreams()) stream.checked = checked;
+    updateTotal();
+  }
+
+  checkAll.addEventListener("click", () => setAllStreams(true));
+  clearAll.addEventListener("click", () => setAllStreams(false));
   list.addEventListener("change", updateTotal);
   form.addEventListener("submit", event => {
     if (submit.disabled) {
