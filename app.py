@@ -90,7 +90,7 @@ SMTP_FROM_EMAIL=os.getenv("SMTP_FROM_EMAIL",SMTP_USERNAME).strip()
 SMTP_FROM_NAME=os.getenv("SMTP_FROM_NAME","ODM Training Tally Reports").strip()
 SMTP_USE_TLS=os.getenv("SMTP_USE_TLS","true").strip().lower() not in ("0","false","no")
 SMTP_USE_SSL=os.getenv("SMTP_USE_SSL","false").strip().lower() in ("1","true","yes")
-TALLY_REPORT_FORMAT_VERSION="V23.223-agent-roster"
+TALLY_REPORT_FORMAT_VERSION="V23.223-branded-photos"
 
 ELECTIONS=[
  ("governor","Governor",6),("senator","Senator",6),
@@ -5949,36 +5949,50 @@ def _pdf_plain_html(value):
  value=re.sub(r"<[^>]+>","",value)
  return re.sub(r"\s+"," ",unescape(value)).strip()
 
-def _pdf_photo(src,deadline=None):
- """Return a small in-memory candidate image without letting photos exhaust RAM."""
+def _pdf_photo(src,deadline):
+ """Load a bounded candidate-portal image into the report."""
  src=unescape(str(src or "")).strip()
- if not src:return None
- raw=None
+ if not src or not CANDIDATE_PORTAL_BASE_URL:
+  return None
+ base=urlparse(CANDIDATE_PORTAL_BASE_URL)
+ url=urlparse(urljoin(CANDIDATE_PORTAL_BASE_URL+"/",src))
+ if (base.scheme not in {"http","https"} or url.netloc!=base.netloc
+     or not re.fullmatch(r"/candidate-photo/[0-9]+",url.path)):
+  return None
+ remaining=deadline-time.monotonic()
+ if remaining<=0:
+  return None
  try:
-  if src.startswith("/static/"):
-   path=os.path.join(app.root_path,src.lstrip("/"))
-   if os.path.isfile(path):
-    with open(path,"rb") as f:raw=f.read(3*1024*1024+1)
-  elif src.startswith("http://") or src.startswith("https://"):
-   if deadline is not None and time.monotonic()>=deadline:return None
-   remaining=max(0.5,(deadline-time.monotonic()) if deadline is not None else 2.0)
-   response=requests.get(src,timeout=(min(1.0,remaining),min(1.5,remaining)),stream=True)
-   response.raise_for_status()
+  max_bytes=3*1024*1024
+  # Use the configured scheme even if the portal generated an HTTP link
+  # behind its reverse proxy.
+  photo_url=base._replace(path=url.path,params="",query="",fragment="").geturl()
+  with requests.get(photo_url,timeout=(min(2,remaining),min(2,remaining)),
+                    stream=True,allow_redirects=False) as response:
+   if response.status_code!=200:
+    return None
    chunks=[];total=0
    for chunk in response.iter_content(65536):
+    if time.monotonic()>=deadline:
+     return None
     total+=len(chunk)
-    if total>3*1024*1024:raise ValueError("candidate photo is larger than 3 MB")
+    if total>max_bytes:
+     raise ValueError("candidate photo is larger than 3 MB")
     chunks.append(chunk)
-   raw=b"".join(chunks)
+  raw=b"".join(chunks)
   if not raw:return None
-  source=BytesIO(raw);picture=PILImage.open(source);picture.load();picture.thumbnail((260,300))
-  if picture.mode not in ("RGB","L"):picture=picture.convert("RGB")
+  source=BytesIO(raw)
+  with PILImage.open(source) as original:
+   if original.width*original.height>12_000_000:
+    return None
+   original.thumbnail((260,300))
+   picture=original.convert("RGB")
   compact=BytesIO();picture.save(compact,format="JPEG",quality=78,optimize=True);compact.seek(0)
   image=RLImage(compact,width=18*mm,height=21*mm,kind="proportional")
   image._source_buffer=compact
   return image
  except Exception as exc:
-  app.logger.warning("Candidate photo omitted from fallback PDF: %s",exc)
+  app.logger.warning("Candidate photo unavailable for closing tally PDF: %s",exc)
   return None
 
 def _pdf_table_rows(table_html):
@@ -6008,9 +6022,7 @@ def render_tally_pdf_reportlab(report_html, ref=None):
  # odm_report_header.png in an older build was truncated. Use the validated
  # screen header and verify it before ReportLab receives it; branding must
  # never be allowed to abort all five nomination-report deposits.
- try: report_party_code=row.get("party_code","")
- except Exception: report_party_code=""
- header_path=active_brand_asset_path(report_party_code)
+ header_path=active_brand_asset_path(ref.get("party_code"))
  try:
   with PILImage.open(header_path) as header_check:header_check.verify()
   story.extend([RLImage(header_path,width=190*mm,height=31*mm,kind="proportional"),Spacer(1,2*mm)])
@@ -6053,7 +6065,7 @@ def render_tally_pdf_reportlab(report_html, ref=None):
 
  candidate_match=re.search(r'<table class="candidate-tally-table"[^>]*>(.*?)</table>',source,flags=re.I|re.S)
  candidate_rows=[]
- photo_deadline=time.monotonic()+4.0
+ photo_deadline=time.monotonic()+10.0
  if candidate_match:
   parsed=_pdf_table_rows(candidate_match.group(1))
   for row_index,row in enumerate(parsed):
@@ -6064,7 +6076,7 @@ def render_tally_pdf_reportlab(report_html, ref=None):
    if len(values)<5:continue
    photo_match=re.search(r'<img\b[^>]*src=["\']([^"\']+)',row[1][1],flags=re.I)
    photo=_pdf_photo(photo_match.group(1),photo_deadline) if photo_match else None
-   candidate_rows.append([Paragraph(str(escape(values[0])),body_style),photo or Paragraph("No photo",small_style),Paragraph(str(escape(name)),body_style),Paragraph(str(escape(values[3])),body_style),Paragraph(str(escape(values[4])),body_style)])
+   candidate_rows.append([Paragraph(str(escape(values[0])),body_style),photo or Paragraph("Photo unavailable" if photo_match else "No photo",small_style),Paragraph(str(escape(values[2])),body_style),Paragraph(str(escape(values[3])),body_style),Paragraph(str(escape(values[4])),body_style)])
  if candidate_rows:
   tally=Table(candidate_rows,colWidths=[13*mm,23*mm,91*mm,23*mm,28*mm],repeatRows=1)
   tally.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#111111")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),0.45,colors.HexColor("#aaaaaa")),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("ALIGN",(0,0),(1,-1),"CENTER"),("ALIGN",(3,1),(-1,-1),"CENTER"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#fff8ee")]),("TOPPADDING",(0,0),(-1,-1),4),("BOTTOMPADDING",(0,0),(-1,-1),4)]))
@@ -6368,7 +6380,7 @@ def deposit_report():
   app.logger.exception("Could not read the closed-stream report repository")
   return jsonify(ok=False,error="The report repository could not be read. Retry saving the report."),503
  try:
-  pdf=render_tally_pdf(report_html,ref)
+  pdf=render_tally_pdf(report_html,dict(ref,party_code=party_code,closed_at=row["closed_at"] if row else ""))
  except Exception:
   app.logger.exception("Could not generate the closed-stream PDF for %s",election)
   return jsonify(ok=False,error="The server could not generate the PDF. Retry saving the report."),503
@@ -10245,11 +10257,7 @@ def email_tally():
  safe_title=allowed[election]
  station=ref.get("poll_station","")
  stream=ref.get("stream","")
- # Email the exact archived report produced when the stream was closed. This
- # avoids a second xhtml2pdf pass and prevents remote candidate-photo fetching
- # from exhausting a small Render worker. If the repository is unavailable or
- # the report has not yet been deposited, use the same memory-safe renderer as
- # repository deposit (it removes candidate images before rendering).
+ # Reuse a current archived PDF for this party and stream when available.
  pdf_bytes=None
  pdf_filename=""
  try:
@@ -10258,11 +10266,11 @@ def email_tally():
    with repository_db() as conn:
     with conn.cursor() as cur:
      cur.execute("""SELECT filename,pdf_data FROM simulation_pdf_reports
-                    WHERE session_date=%s AND election=%s AND county=%s AND constituency=%s
-                      AND ward=%s AND poll_station=%s AND stream=%s
+                    WHERE party_code=%s AND format_version=%s AND session_date=%s AND election=%s
+                      AND county=%s AND constituency=%s AND ward=%s AND poll_station=%s AND stream=%s
                     ORDER BY deposited_at DESC,id DESC LIMIT 1""",
-                 (ref.get('session_date',today_iso()),election,ref.get('county',''),ref.get('constituency',''),
-                  ref.get('ward',''),station,stream))
+                 (active_report_party_code(),TALLY_REPORT_FORMAT_VERSION,ref.get('session_date',today_iso()),
+                  election,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),station,stream))
      stored=cur.fetchone()
    if stored and stored.get("pdf_data"):
     pdf_bytes=bytes(stored["pdf_data"])
