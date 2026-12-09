@@ -3140,6 +3140,22 @@ def paper_tally_is_report_ready(ref,paper_voter_limit=None):
   paper_voter_limit=authoritative_paper_voter_count(ref)
  return int(paper_voter_limit or 0)<=0 or paper_tally_submission_has_votes(submission)
 
+def closed_report_readiness(ref):
+ """Apply the same voting-method checks when viewing and archiving tallies."""
+ voting_method=ref.get("voting_method")
+ if not voting_method:
+  agent=current_agent_access() or {}
+  if all(norm_key(agent.get(k))==norm_key(ref.get(k))
+         for k in ("county","constituency","ward","poll_station","stream")):
+   voting_method=agent.get("voting_method")
+ paper_voter_limit=authoritative_paper_voter_count(ref)
+ if voting_method=="electronic":
+  if paper_voter_limit>0:
+   raise MixedVotingMethods("Tally blocked: this electronic stream has paper voter records.")
+  return voting_method,True
+ return voting_method,paper_tally_is_report_ready(ref,paper_voter_limit)
+
+
 def authoritative_precast_voter_count(ref,before_opened_at=None):
  """Count completed voters already recorded for a stream before it opens.
 
@@ -5736,14 +5752,7 @@ def tallies():
   ),403
 
  try:
-  paper_voter_limit=authoritative_paper_voter_count(lock)
-  agent=current_agent_access() or {}
-  voting_method=lock.get("voting_method")
-  if not voting_method and all(norm_key(agent.get(k))==norm_key(lock.get(k)) for k in ("county","constituency","ward","poll_station","stream")):
-   voting_method=agent.get("voting_method")
-  if voting_method=="electronic" and paper_voter_limit>0:
-   raise MixedVotingMethods("Tally blocked: this electronic stream has paper voter records.")
-  paper_ready=voting_method=="electronic" or paper_tally_is_report_ready(lock,paper_voter_limit)
+  voting_method,paper_ready=closed_report_readiness(lock)
  except MixedVotingMethods:
   raise
  except Exception as exc:
@@ -6303,19 +6312,26 @@ def deposit_report():
  allowed={k:t for k,t,_ in ELECTIONS}
  if election not in allowed or not report_html:return jsonify({"ok":False,"error":"Invalid report."}),400
  try:
-  paper_voter_limit=authoritative_paper_voter_count(ref)
-  if not paper_tally_is_report_ready(ref,paper_voter_limit):
+  _method,ready=closed_report_readiness(ref)
+  if not ready:
    return jsonify({
     "ok":False,"paper_tally_required":True,
-    "error":("Final report blocked: paper voters are recorded for this stream, "
-             "but valid paper vote totals have not been submitted.")
+    "error":"The required paper tally is missing or incomplete. Submit the paper tally before saving reports."
    }),409
+ except MixedVotingMethods as exc:
+  return jsonify(ok=False,error=str(exc)),409
  except Exception as exc:
   app.logger.warning("Paper-tally readiness check failed before report deposit: %s",exc)
   return jsonify({"ok":False,"error":"Final report paused: paper-voter records could not be confirmed."}),503
  # Never create an empty repository report. A formally closed stream must
  # also have at least one completed simulated voter session.
- participants=stream_distinct_voter_count(ref)
+ try:
+  participants=stream_distinct_voter_count(ref)
+ except MixedVotingMethods as exc:
+  return jsonify(ok=False,error=str(exc)),409
+ except Exception:
+  app.logger.exception("Could not check participation for a closed-stream report")
+  return jsonify(ok=False,error="Could not check voter participation. Retry saving the report."),503
  if participants < 1:
   return jsonify({
    "ok":False,
@@ -6325,32 +6341,48 @@ def deposit_report():
  title=allowed[election];party_code=active_report_party_code()
  safe=lambda v: re.sub(r'[^A-Za-z0-9_-]+','_',str(v or '')).strip('_') or 'unknown'
  filename=f"{party_code}_{safe(title)}_Tally_{safe(ref.get('poll_station'))}_{safe(ref.get('stream'))}.pdf"
- now=kenya_now().isoformat(timespec='seconds'); init_repository_db()
- # Store the structured tally before handling the PDF. This makes repeated
- # deposits/backfills repair consolidation even when the PDF already exists.
- certify_stream_tally(ref,election)
+ now=kenya_now().isoformat(timespec='seconds')
+ try:
+  init_repository_db()
+  certify_stream_tally(ref,election)
+ except MixedVotingMethods as exc:
+  return jsonify(ok=False,error=str(exc)),409
+ except Exception:
+  app.logger.exception("Could not certify the closed-stream tally for %s",election)
+  return jsonify(ok=False,error="Could not certify the tally from stored votes. Report was not archived."),503
  # Critical speed path: if this stream/category PDF already exists, do NOT run
  # xhtml2pdf again. Tally pages may be revisited many times after closing.
- with repository_db() as conn:
-  with conn.cursor() as cur:
-   cur.execute("""SELECT id, filename, format_version FROM simulation_pdf_reports
-                  WHERE party_code=%s AND session_date=%s AND election=%s AND county=%s AND constituency=%s
-                    AND ward=%s AND poll_station=%s AND stream=%s
-                  LIMIT 1""",
-               (party_code,ref.get('session_date',today_iso()),election,ref.get('county',''),ref.get('constituency',''),
-                ref.get('ward',''),ref.get('poll_station',''),ref.get('stream','')))
-   existing=cur.fetchone()
- if existing and str(existing.get('format_version') or '')==TALLY_REPORT_FORMAT_VERSION:
-  return jsonify({"ok":True,"filename":existing.get('filename') or filename,"already_exists":True})
- # Generate the PDF only for a genuinely missing repository item.
- pdf=render_tally_pdf(report_html,ref)
- with repository_db() as conn:
-  with conn.cursor() as cur:
-   cur.execute("""INSERT INTO simulation_pdf_reports(party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename,pdf_data,format_version)
-    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-    ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream) DO UPDATE SET election_title=EXCLUDED.election_title,closed_at=EXCLUDED.closed_at,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
-    (party_code,ref.get('session_date',today_iso()),election,title,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),ref.get('poll_station',''),ref.get('stream',''),row['closed_at'] if row else '',now,filename,psycopg.Binary(pdf),TALLY_REPORT_FORMAT_VERSION))
-  conn.commit()
+ try:
+  with repository_db() as conn:
+   with conn.cursor() as cur:
+    cur.execute("""SELECT id, filename, format_version FROM simulation_pdf_reports
+                   WHERE party_code=%s AND session_date=%s AND election=%s AND county=%s AND constituency=%s
+                     AND ward=%s AND poll_station=%s AND stream=%s
+                   LIMIT 1""",
+                (party_code,ref.get('session_date',today_iso()),election,ref.get('county',''),ref.get('constituency',''),
+                 ref.get('ward',''),ref.get('poll_station',''),ref.get('stream','')))
+    existing=cur.fetchone()
+  if existing and str(existing.get('format_version') or '')==TALLY_REPORT_FORMAT_VERSION:
+   return jsonify({"ok":True,"filename":existing.get('filename') or filename,"already_exists":True})
+ except Exception:
+  app.logger.exception("Could not read the closed-stream report repository")
+  return jsonify(ok=False,error="The report repository could not be read. Retry saving the report."),503
+ try:
+  pdf=render_tally_pdf(report_html,ref)
+ except Exception:
+  app.logger.exception("Could not generate the closed-stream PDF for %s",election)
+  return jsonify(ok=False,error="The server could not generate the PDF. Retry saving the report."),503
+ try:
+  with repository_db() as conn:
+   with conn.cursor() as cur:
+    cur.execute("""INSERT INTO simulation_pdf_reports(party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename,pdf_data,format_version)
+     VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+     ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream) DO UPDATE SET election_title=EXCLUDED.election_title,closed_at=EXCLUDED.closed_at,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
+     (party_code,ref.get('session_date',today_iso()),election,title,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),ref.get('poll_station',''),ref.get('stream',''),row['closed_at'] if row else '',now,filename,psycopg.Binary(pdf),TALLY_REPORT_FORMAT_VERSION))
+   conn.commit()
+ except Exception:
+  app.logger.exception("Could not archive the closed-stream PDF for %s",election)
+  return jsonify(ok=False,error="The PDF was generated but could not be stored. Retry saving the report."),503
  invalidate_repository_cache()
  del pdf,report_html
  gc.collect()
