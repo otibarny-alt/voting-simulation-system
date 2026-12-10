@@ -4078,16 +4078,26 @@ def paper_tally():
  repairing_empty_submission=bool(existing and paper_voter_limit>0 and not paper_tally_submission_has_votes(existing))
  if repairing_empty_submission:
   existing=None
- csrf=session.get("paper_tally_csrf")
- if not csrf:csrf=secrets.token_urlsafe(32);session["paper_tally_csrf"]=csrf
+ # Bind the form to the authenticated pairing and this exact stream closure.
+ # Concurrent requests may refresh Flask's session cookie while the form is open.
+ closure=str(row["closed_at"])
+ form_scope=json.dumps([
+  "paper-tally-v1",ELECTION_ID,agent["terminal_session_token"],agent["agent_id"],
+  ref["session_date"],ref["poll_station"],ref["stream"],closure
+ ],separators=(",",":"))
+ csrf=hmac.new(app.secret_key.encode("utf-8"),form_scope.encode("utf-8"),hashlib.sha256).hexdigest()
  error=""
+ draft_votes={}
  if request.method=="POST":
+  elections=request.form.getlist("election");candidate_ids=request.form.getlist("candidate_id")
+  candidate_names=request.form.getlist("candidate_name");values=request.form.getlist("paper_votes")
+  draft_votes={(election,cid):value if re.fullmatch(r"[0-9]{1,12}",value) else ""
+               for election,cid,value in zip(elections,candidate_ids,values)}
   supplied=request.form.get("csrf_token","")
-  if not supplied or not hmac.compare_digest(supplied,csrf):error="Security token expired. Reload and submit again."
+  if not re.fullmatch(r"[0-9a-f]{64}",supplied) or not hmac.compare_digest(supplied,csrf):
+   error="The form security token changed. Your entries are still shown below. Check them against the count sheet and submit again."
   elif existing:error="Paper votes for this polling-station stream have already been submitted and locked."
   else:
-   elections=request.form.getlist("election");candidate_ids=request.form.getlist("candidate_id")
-   candidate_names=request.form.getlist("candidate_name");values=request.form.getlist("paper_votes")
    allowed={(section["key"],str(c.get("candidate_id") or "")):str(c.get("name") or "") for section in sections for c in section["candidates"]}
    entries=[];category_totals={key:0 for key,_,_ in ELECTIONS}
    if not (len(elections)==len(candidate_ids)==len(candidate_names)==len(values)==len(allowed)):
@@ -4126,8 +4136,15 @@ def paper_tally():
        closed=cur.fetchone()
        if not closed or not closed.get("closed_at"):
         raise ValueError("Close this stream before submitting paper ballots.")
+       if str(closed["closed_at"])!=closure:
+        raise ValueError("The stream was closed again while this form was open. Review the updated form before submitting.")
        assert_no_electronic_events(cur,ref)
        if repairing_empty_submission:
+        cur.execute("""SELECT category_totals FROM simulation_paper_tally_submissions
+                       WHERE session_date=%s AND poll_station=%s AND stream=%s""",
+                    (ref["session_date"],ref["poll_station"],ref["stream"]))
+        if paper_tally_submission_has_votes(cur.fetchone()):
+         raise ValueError("Paper tally was already submitted by another active session.")
         # Remove the invalid legacy lock and any electronic-only PDFs it
         # allowed. Corrected reports will be regenerated from combined totals.
         cur.execute("""DELETE FROM simulation_pdf_reports
@@ -4163,9 +4180,12 @@ def paper_tally():
     except Exception as exc:
      app.logger.exception("Paper tally submission failed for %s / %s",ref["poll_station"],ref["stream"])
      error="Paper tally was not saved: "+str(exc)
- return render_template("paper_tally.html",ref=ref,sections=sections,
+ response=make_response(render_template("paper_tally.html",ref=ref,sections=sections,
                         existing=existing,csrf_token=csrf,error=error,
-                        paper_voter_limit=paper_voter_limit)
+                        paper_voter_limit=paper_voter_limit,draft_votes=draft_votes,
+                        default_vote="" if request.method=="POST" else "0"))
+ response.headers["Cache-Control"]="no-store"
+ return response
 
 def populate_report_agents(geo, candidates, party_code=None):
  """Attach the verified station roster to certification rows by public candidate ID."""
