@@ -32,7 +32,6 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from PIL import Image as PILImage
 from pypdf import PdfReader, PdfWriter
-from contextlib import nullcontext
 import master_register as master_register
 import import_master_register as master_register_import
 
@@ -91,7 +90,7 @@ SMTP_FROM_EMAIL=os.getenv("SMTP_FROM_EMAIL",SMTP_USERNAME).strip()
 SMTP_FROM_NAME=os.getenv("SMTP_FROM_NAME","ODM Training Tally Reports").strip()
 SMTP_USE_TLS=os.getenv("SMTP_USE_TLS","true").strip().lower() not in ("0","false","no")
 SMTP_USE_SSL=os.getenv("SMTP_USE_SSL","false").strip().lower() in ("1","true","yes")
-TALLY_REPORT_FORMAT_VERSION="V23.223-cumulative-reclose-v2-report-banner"
+TALLY_REPORT_FORMAT_VERSION="V23.223-cumulative-reclose-v2"
 
 ELECTIONS=[
  ("governor","Governor",6),("senator","Senator",6),
@@ -147,7 +146,7 @@ AGENTS_LOGIN = os.getenv("AGENTS_LOGIN_FILENAME", "agents_login.csv")
 DATA_UPLOAD_DIR = os.getenv("DATA_UPLOAD_DIR", "").strip()
 VOTING_OPEN_TIME = os.getenv("VOTING_OPEN_TIME", "").strip()
 VOTING_CLOSE_TIME = os.getenv("VOTING_CLOSE_TIME", "").strip()
-REPORT_HEADER_IMAGE_URL = os.getenv("REPORT_HEADER_IMAGE_URL", "/party-brand/asset/report").strip()
+REPORT_HEADER_IMAGE_URL = os.getenv("REPORT_HEADER_IMAGE_URL", "/static/odm_report_header.png").strip()
 KOBO_BASE_URL = os.getenv("KOBO_BASE_URL", "https://kf.kobotoolbox.org").rstrip("/")
 MEMBERSHIP_ASSET_UID = os.getenv("MEMBERSHIP_ASSET_UID", "").strip()
 KOBO_API_TOKEN = os.getenv("KOBO_API_TOKEN", "").strip()
@@ -385,7 +384,7 @@ def stream_control_access_required(fn):
 
 @app.context_processor
 def inject_voting_agent_access():
- return {"agent_access":current_agent_access(),"party_brand":dict(_PARTY_BRAND_CACHE["value"])}
+ return {"agent_access":current_agent_access(),"party_brand":active_party_brand()}
 
 
 def managed_data_file(configured_name):
@@ -426,13 +425,11 @@ def active_party_brand(force=False):
   code="ODM"
   if DATABASE_URL:
    try:
-    with psycopg.connect(pg_url(),row_factory=dict_row,connect_timeout=3,
-                         options="-c statement_timeout=2000") as conn:
-     # A fresh database defaults to ODM until the branding admin creates the table.
-     exists=conn.execute("SELECT to_regclass('app_party_branding') IS NOT NULL AS ready").fetchone()
-     if exists["ready"]:
-      row=conn.execute("SELECT party_code FROM app_party_branding WHERE singleton=TRUE").fetchone()
-      if row:code=str(row.get("party_code") or "ODM").upper()
+    init_party_branding_db()
+    with psycopg.connect(pg_url(),row_factory=dict_row,connect_timeout=5,
+                         options="-c statement_timeout=8000") as conn:
+     row=conn.execute("SELECT party_code FROM app_party_branding WHERE singleton=TRUE").fetchone()
+     if row:code=str(row.get("party_code") or "ODM").upper()
    except Exception:
     app.logger.exception("Unable to load shared party branding; using last known setting")
     code=str((_PARTY_BRAND_CACHE.get("value") or {}).get("code") or "ODM")
@@ -441,15 +438,14 @@ def active_party_brand(force=False):
   return dict(value)
 
 
-def active_brand_asset_path(party_code=None, *, report=False):
+def active_brand_asset_path(party_code=None):
  code=str(party_code or "").strip().upper()
  brand=dict(PARTY_BRANDS.get(code)) if code in PARTY_BRANDS else active_party_brand()
- filename="nomination_reports_banner.png" if report and brand["code"]=="ODM" else brand["header_file"]
- return os.path.join(app.root_path,"static",filename)
+ return os.path.join(app.root_path,"static",brand["header_file"])
 
 
-def active_brand_header_url(brand=None):
- brand=brand or active_party_brand()
+def active_brand_header_url():
+ brand=active_party_brand()
  version=brand.get("asset_version") or brand["code"]
  return url_for("party_brand_asset",kind="header",v=version)
 
@@ -468,7 +464,7 @@ def party_branding_api():
 @app.get("/membership-voter-lookup-banner-v23-210.png")
 def membership_voter_lookup_banner_v23_210():
  """Serve the ODM banner or the universal UDA banner for the active party."""
- brand=_PARTY_BRAND_CACHE["value"]
+ brand=active_party_brand()
  filename=brand["header_file"] if brand["code"]=="UDA" else "orange_voting_banner_v23_210.png"
  path=os.path.join(app.root_path,"static",filename)
  if not os.path.isfile(path):return Response("Page banner is unavailable.",status=404,mimetype="text/plain")
@@ -481,7 +477,7 @@ def membership_voter_lookup_banner_v23_210():
 @app.get("/voter-lookup-banner-v23-212.png")
 def voter_lookup_banner_v23_212():
  """Serve the ODM banner or the universal UDA banner for the active party."""
- brand=_PARTY_BRAND_CACHE["value"]
+ brand=active_party_brand()
  filename=brand["header_file"] if brand["code"]=="UDA" else "voter_lookup_verification_banner_v23_212.png"
  path=os.path.join(app.root_path,"static",filename)
  if not os.path.isfile(path):return Response("Voter lookup banner is unavailable.",status=404,mimetype="text/plain")
@@ -502,9 +498,9 @@ def system_unavailable_v23_213():
 @app.get("/service-worker-v23-213.js")
 def service_worker_v23_213():
  """Replace upstream 502/503/504 navigation responses with a cached recovery UI."""
- script=r'''const CACHE="odm-terminal-fallback-v23-213-fast";
+ script=r'''const CACHE="odm-terminal-fallback-v23-213";
 const FALLBACK="/system-unavailable-v23-213";
-const PRECACHE=[FALLBACK];
+const PRECACHE=[FALLBACK,"/voter-lookup-banner-v23-212.png"];
 self.addEventListener("install",event=>{
  event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(PRECACHE)).then(()=>self.skipWaiting()));
 });
@@ -515,12 +511,10 @@ self.addEventListener("fetch",event=>{
  const request=event.request;
  if(request.method!=="GET"||request.mode!=="navigate")return;
  event.respondWith((async()=>{
-  const controller=new AbortController();
-  const timer=setTimeout(()=>controller.abort(),12000);
   try{
-   const response=await fetch(request,{signal:controller.signal});
+   const response=await fetch(request);
    if(![502,503,504].includes(response.status))return response;
-  }catch(error){}finally{clearTimeout(timer);}
+  }catch(error){}
   return (await caches.match(FALLBACK))||new Response("Service temporarily unavailable. Please retry.",{status:503,headers:{"Content-Type":"text/plain; charset=utf-8"}});
  })());
 });'''
@@ -528,11 +522,6 @@ self.addEventListener("fetch",event=>{
  response.headers["Cache-Control"]="no-cache, no-store, must-revalidate"
  response.headers["Service-Worker-Allowed"]="/"
  return response
-
-
-@app.get("/healthz")
-def web_health():
- return Response("ok",mimetype="text/plain",headers={"Cache-Control":"no-store"})
 
 
 @app.get("/main-navigation-dashboard")
@@ -548,7 +537,7 @@ def main_navigation_dashboard():
 @app.get("/party-brand/asset/<kind>")
 def party_brand_asset(kind):
  if kind not in {"header","screen","report","pdf"}:return Response("Not found",status=404)
- return send_file(active_brand_asset_path(_PARTY_BRAND_CACHE["value"]["code"],report=kind=="report"),max_age=60,conditional=True)
+ return send_file(active_brand_asset_path(),max_age=60,conditional=True)
 
 
 @app.route("/admin/party-branding",methods=["GET","POST"])
@@ -591,10 +580,8 @@ def apply_party_branding_to_html(response):
  """Apply branding even to legacy templates while preserving field/API names."""
  ctype=str(response.headers.get("Content-Type") or "").lower()
  if response.direct_passthrough or "text/html" not in ctype:return response
- if response.status_code>=300 or request.endpoint=="system_unavailable_v23_213":return response
  try:
-  brand=dict(_PARTY_BRAND_CACHE["value"])
-  header_url=active_brand_header_url(brand)
+  brand=active_party_brand()
   html=response.get_data(as_text=True)
   # These two legacy, cache-busting image routes intentionally retain their
   # distinct ODM artwork while ODM is selected.  Under UDA they must both use
@@ -602,12 +589,12 @@ def apply_party_branding_to_html(response):
   if brand["code"]=="UDA":
    for old in ("/membership-voter-lookup-banner-v23-210.png",
                "/voter-lookup-banner-v23-212.png"):
-    html=re.sub(re.escape(old)+r"(?:\?[^\"']*)?",header_url,html)
+    html=re.sub(re.escape(old)+r"(?:\?[^\"']*)?",active_brand_header_url(),html)
   for old in ("/static/odm_screen_header.png","/static/odm_report_header.png","/static/odm_pdf_header.jpg",
               "/static/voter_verification_logo.jpeg","/static/voter_verification_logo.jpg","/static/voter_verification_logo.png"):
-   html=html.replace(old,header_url)
+   html=html.replace(old,active_brand_header_url())
   html=re.sub(r'''(?i)(?:https?://[^"']+)?/static/[^"']*(?:odm|voter_verification_logo)[^"']*\.(?:png|jpe?g)(?:\?[^"']*)?''',
-              header_url,html)
+              active_brand_header_url(),html)
   # Text-node replacement avoids renaming stable form fields such as
   # odm_membership_no, which remain part of the database/API contract.
   # Visible wording is party-neutral. Stable database/API names and saved
@@ -780,8 +767,8 @@ def stream_finalization_status():
    with repository_db() as conn:
     with conn.cursor() as cur:
      cur.execute("""SELECT COUNT(DISTINCT election) AS n FROM simulation_pdf_reports
-                    WHERE session_date=%s AND poll_station=%s AND stream=%s AND closed_at=%s AND NOT withdrawn""",
-                 (row.get("session_date"),poll_station,stream,row.get("closed_at")))
+                    WHERE session_date=%s AND poll_station=%s AND stream=%s""",
+                 (row.get("session_date"),poll_station,stream))
      report_row=cur.fetchone()
      reports_generated=int((report_row or {}).get("n") or 0)
   return jsonify({
@@ -877,14 +864,14 @@ def _candidate_catalog_key_lock(cache_key):
  with _CANDIDATE_CATALOG_CACHE_LOCK:
   return _CANDIDATE_CATALOG_KEY_LOCKS.setdefault(cache_key,threading.Lock())
 
-def candidate_portal_catalog(geo, party_code=None, *, background=False):
+def candidate_portal_catalog(geo, party_code=None):
  party_code=str(party_code or active_party_brand().get("code") or "ODM").strip().upper()
  cache_key=(party_code,)+tuple(norm_key(geo.get(k,"")) for k in ("county","constituency","ward"))
  now=time.monotonic()
  cached=_CANDIDATE_CATALOG_CACHE.get(cache_key)
  if cached and now-cached[0] < CANDIDATE_CATALOG_CACHE_SECONDS:
   return copy.deepcopy(cached[1])
- with (nullcontext() if background else _candidate_catalog_key_lock(cache_key)):
+ with _candidate_catalog_key_lock(cache_key):
   # Single-flight the remote catalogue request. Without this guard, concurrent
   # Presidential and MCA refreshes can make identical calls and exhaust the
   # small Render worker while both wait on the candidate service.
@@ -902,7 +889,7 @@ def candidate_portal_catalog(geo, party_code=None, *, background=False):
     "ward":geo.get("ward",""),
     "party_code":party_code
    },
-   timeout=(2,4) if background else (4,10)
+   timeout=(4,10)
   )
   r.raise_for_status()
   payload=r.json()
@@ -1291,31 +1278,15 @@ def serial_lookup_voted_message(national_id,voted):
          ". Its serial number cannot be displayed again.")
 
 def init_repository_db():
- """Apply repository migrations only when the deployed schema needs them."""
+ """Initialize only the table used by the PDF repository."""
  global _REPOSITORY_DB_READY
  if not DATABASE_URL or _REPOSITORY_DB_READY:
   return
- if not _REPOSITORY_DB_INIT_LOCK.acquire(timeout=2):
-  raise TimeoutError("Report repository schema update is in progress.")
- try:
+ with _REPOSITORY_DB_INIT_LOCK:
   if _REPOSITORY_DB_READY:
    return
   with repository_db() as conn:
    with conn.cursor() as cur:
-    cur.execute("""SELECT to_regclass('simulation_pdf_report_versions') IS NOT NULL
-                       AND to_regclass('simulation_opening_pdf_report_versions') IS NOT NULL
-                       AND to_regclass('uq_sim_pdf_party_stream_close') IS NOT NULL
-                       AND to_regclass('uq_sim_opening_pdf_stream_opening') IS NOT NULL
-                       AND to_regclass('simulation_certified_stream_tallies') IS NOT NULL
-                       AND to_regclass('simulation_paper_vote_tallies') IS NOT NULL
-                       AND to_regclass('simulation_paper_tally_submissions') IS NOT NULL AS ready""")
-    if cur.fetchone()["ready"]:
-     _REPOSITORY_DB_READY=True
-     return
-    cur.execute("SELECT pg_try_advisory_xact_lock(8296726104518237) AS acquired")
-    if not cur.fetchone()["acquired"]:
-     raise TimeoutError("Report repository schema update is in progress.")
-    cur.execute("SET LOCAL lock_timeout = '1500ms'")
     cur.execute("""
      CREATE TABLE IF NOT EXISTS simulation_pdf_reports(
        id BIGSERIAL PRIMARY KEY,
@@ -1339,23 +1310,8 @@ def init_repository_db():
     # Polling-station and stream names can repeat in different wards/counties.
     # Replace the legacy partial geographic uniqueness rule with the full key.
     cur.execute("ALTER TABLE simulation_pdf_reports DROP CONSTRAINT IF EXISTS simulation_pdf_reports_session_date_election_poll_station_stream_key")
-    cur.execute("ALTER TABLE simulation_pdf_reports DROP CONSTRAINT IF EXISTS simulation_pdf_reports_session_date_election_poll_station_s_key")
     cur.execute("DROP INDEX IF EXISTS uq_sim_pdf_full_geo")
-    cur.execute("ALTER TABLE simulation_pdf_reports ADD COLUMN IF NOT EXISTS withdrawn BOOLEAN NOT NULL DEFAULT FALSE")
-    cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_pdf_party_stream_close
-                   ON simulation_pdf_reports(party_code,session_date,election,county,constituency,ward,poll_station,stream,closed_at)""")
-    cur.execute("DROP INDEX IF EXISTS uq_sim_pdf_party_full_geo")
-    cur.execute("""CREATE OR REPLACE VIEW simulation_pdf_report_versions AS
-                   SELECT id,party_code,session_date,election,election_title,county,constituency,
-                          ward,poll_station,stream,closed_at,deposited_at,filename,withdrawn,
-                          ROW_NUMBER() OVER (
-                           PARTITION BY party_code,election,UPPER(TRIM(COALESCE(county,''))),
-                                        UPPER(TRIM(COALESCE(constituency,''))),UPPER(TRIM(COALESCE(ward,''))),
-                                        UPPER(TRIM(poll_station)),UPPER(TRIM(stream))
-                           ORDER BY NULLIF(closed_at,'')::timestamptz DESC NULLS LAST,
-                                    session_date DESC,deposited_at DESC,id DESC
-                          ) AS version_rank
-                   FROM simulation_pdf_reports""")
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_pdf_party_full_geo ON simulation_pdf_reports(party_code,session_date,election,county,constituency,ward,poll_station,stream)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_pdf_party_election ON simulation_pdf_reports(party_code,election,deposited_at DESC,id DESC)")
     cur.execute("""
      CREATE TABLE IF NOT EXISTS simulation_opening_pdf_reports(
@@ -1371,20 +1327,7 @@ def init_repository_db():
     cur.execute("ALTER TABLE simulation_opening_pdf_reports ADD COLUMN IF NOT EXISTS party_code TEXT NOT NULL DEFAULT 'ODM'")
     cur.execute("UPDATE simulation_opening_pdf_reports SET party_code='ODM' WHERE party_code IS NULL OR party_code NOT IN ('ODM','UDA')")
     cur.execute("DROP INDEX IF EXISTS uq_sim_opening_pdf_full_geo")
-    cur.execute("ALTER TABLE simulation_opening_pdf_reports ADD COLUMN IF NOT EXISTS withdrawn BOOLEAN NOT NULL DEFAULT FALSE")
-    cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_opening_pdf_stream_opening
-                   ON simulation_opening_pdf_reports(party_code,session_date,county,constituency,ward,poll_station,stream,opened_at)""")
-    cur.execute("DROP INDEX IF EXISTS uq_sim_opening_pdf_party_full_geo")
-    cur.execute("""CREATE OR REPLACE VIEW simulation_opening_pdf_report_versions AS
-                   SELECT id,party_code,session_date,county,constituency,ward,poll_station,stream,
-                          opened_at,deposited_at,filename,withdrawn,
-                          ROW_NUMBER() OVER (
-                           PARTITION BY party_code,UPPER(TRIM(county)),UPPER(TRIM(constituency)),
-                                        UPPER(TRIM(ward)),UPPER(TRIM(poll_station)),UPPER(TRIM(stream))
-                           ORDER BY NULLIF(opened_at,'')::timestamptz DESC NULLS LAST,
-                                    session_date DESC,deposited_at DESC,id DESC
-                          ) AS version_rank
-                   FROM simulation_opening_pdf_reports""")
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_opening_pdf_party_full_geo ON simulation_opening_pdf_reports(party_code,session_date,county,constituency,ward,poll_station,stream)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_opening_pdf_party ON simulation_opening_pdf_reports(party_code,deposited_at DESC,id DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_opening_pdf_deposited ON simulation_opening_pdf_reports(deposited_at DESC,id DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_opening_pdf_geo ON simulation_opening_pdf_reports(county,constituency,ward,poll_station,stream)")
@@ -1418,8 +1361,6 @@ def init_repository_db():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_paper_tallies_dashboard ON simulation_paper_vote_tallies(session_date,election,county,constituency,ward,poll_station,stream)")
    conn.commit()
   _REPOSITORY_DB_READY=True
- finally:
-  _REPOSITORY_DB_INIT_LOCK.release()
 
 def init_dashboard_db():
  """Initialize only the two lightweight tables used by live result feeds.
@@ -1943,13 +1884,19 @@ def restore_remote_owner_after_reopen(lock_data,owner_token):
   conn.commit()
  return restored
 
-def unlock_paper_tallies_for_reopen(session_date,poll_station,stream):
- """Allow a reopened stream to submit an updated cumulative paper tally."""
+def delete_repository_reports_for_stream(session_date,poll_station,stream):
+ """Remove stale PDFs when a closed training stream is reopened.
+ Fresh PDFs will be generated after the stream is closed again."""
  if not DATABASE_URL:
-  return
+  return 0
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
+   cur.execute("""
+    DELETE FROM simulation_pdf_reports
+    WHERE session_date=%s AND poll_station=%s AND stream=%s
+   """,(session_date,poll_station,stream))
+   n=cur.rowcount
    # A reopened stream may admit more paper voters. Unlock the previous paper
    # submission so the cumulative physical count can be entered again after
    # the next close.
@@ -1960,6 +1907,8 @@ def unlock_paper_tallies_for_reopen(session_date,poll_station,stream):
     WHERE session_date=%s AND poll_station=%s AND stream=%s""",
     (session_date,poll_station,stream))
   conn.commit()
+ invalidate_repository_cache()
+ return n
 
 def release_global_lock(lock_data, owner_token):
  """
@@ -3705,11 +3654,13 @@ def admin_reopen_stream():
  c.execute("UPDATE stream_sessions SET closed_at=NULL WHERE id=?",(row["id"],))
  c.commit(); c.close()
 
- # Keep the last published PDFs until a new close is successfully deposited.
+ # PDFs generated at the earlier close are now stale because additional voters
+ # may participate. Remove only this stream's repository copies; the final close
+ # will generate fresh reports containing the complete totals.
  try:
-  unlock_paper_tallies_for_reopen(session_date,ps,st)
+  delete_repository_reports_for_stream(session_date,ps,st)
  except Exception as exc:
-  app.logger.warning("Could not unlock paper tallies during reopen: %s",exc)
+  app.logger.warning("Could not remove stale repository PDFs during reopen: %s",exc)
 
  session["stream_reopened_notice"]="ADMIN REOPEN COMPLETE: this training stream is open again. Existing votes were preserved and new eligible voters may continue."
  session.pop("post_reset_new_stream_locked",None)
@@ -4155,8 +4106,8 @@ def paper_tally():
         # Remove the invalid legacy lock and any electronic-only PDFs it
         # allowed. Corrected reports will be regenerated from combined totals.
         cur.execute("""DELETE FROM simulation_pdf_reports
-         WHERE session_date=%s AND poll_station=%s AND stream=%s AND closed_at=%s""",
-         (ref["session_date"],ref["poll_station"],ref["stream"],closed["closed_at"]))
+         WHERE session_date=%s AND poll_station=%s AND stream=%s""",
+         (ref["session_date"],ref["poll_station"],ref["stream"]))
         cur.execute("""DELETE FROM simulation_certified_stream_tallies
          WHERE session_date=%s AND poll_station=%s AND stream=%s""",
          (ref["session_date"],ref["poll_station"],ref["stream"]))
@@ -6317,7 +6268,10 @@ def render_tally_pdf_reportlab(report_html, ref=None):
  body_style=ParagraphStyle("FallbackBody",parent=styles["BodyText"],fontSize=8.2,leading=10)
  small_style=ParagraphStyle("FallbackSmall",parent=body_style,fontSize=7.4,leading=9)
  story=[]
- header_path=active_brand_asset_path(ref.get("party_code"),report=True)
+ # odm_report_header.png in an older build was truncated. Use the validated
+ # screen header and verify it before ReportLab receives it; branding must
+ # never be allowed to abort all five nomination-report deposits.
+ header_path=active_brand_asset_path(ref.get("party_code"))
  try:
   with PILImage.open(header_path) as header_check:header_check.verify()
   story.extend([RLImage(header_path,width=190*mm,height=31*mm,kind="proportional"),Spacer(1,2*mm)])
@@ -6442,7 +6396,7 @@ def render_tally_pdf(report_html, ref=None):
  """
  pdf_header_html=""
  try:
-  header_path=active_brand_asset_path(ref.get("party_code"),report=True)
+  header_path=active_brand_asset_path()
   if os.path.isfile(header_path):
    import base64
    with open(header_path,"rb") as f: header_b64=base64.b64encode(f.read()).decode("ascii")
@@ -6488,9 +6442,9 @@ def repository_counts(force=False,party_code=None):
  with repository_db() as conn:
   with conn.cursor() as cur:
    if party_code=="ALL":
-    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_report_versions WHERE version_rank=1 AND NOT withdrawn GROUP BY election")
+    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_reports GROUP BY election")
    else:
-    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_report_versions WHERE version_rank=1 AND NOT withdrawn AND party_code=%s GROUP BY election",(party_code,))
+    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_reports WHERE party_code=%s GROUP BY election",(party_code,))
    value={r['election']:int(r['report_count']) for r in cur.fetchall()}
  return dict(value)
 
@@ -6535,10 +6489,9 @@ def repository_filter_sets(election,filters):
  _REPO_FILTER_CACHE[key]=(now,{k:list(v) for k,v in result.items()})
  return result
 
-def repository_category_rows(election,filters,page=1,per_page=50,history=False):
+def repository_category_rows(election,filters,page=1,per_page=50):
  init_repository_db()
- version_condition='version_rank>1' if history else 'version_rank=1'
- where=['election=%s',version_condition,'NOT withdrawn']; params=[election]
+ where=['election=%s']; params=[election]
  party_code=requested_report_party(filters.get("party_code"))
  if party_code!="ALL":
   where.append('party_code=%s');params.append(party_code)
@@ -6550,10 +6503,10 @@ def repository_category_rows(election,filters,page=1,per_page=50,history=False):
  base=' AND '.join(where)
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_pdf_report_versions WHERE {base}",params)
+   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_pdf_reports WHERE {base}",params)
    total=int(cur.fetchone()['n'])
    cur.execute(f"""SELECT id,party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename
-    FROM simulation_pdf_report_versions WHERE {base}
+    FROM simulation_pdf_reports WHERE {base}
     ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
    rows=cur.fetchall()
  return rows,total
@@ -6670,10 +6623,10 @@ def deposit_report():
    with conn.cursor() as cur:
     cur.execute("""SELECT id, filename, format_version, closed_at FROM simulation_pdf_reports
                    WHERE party_code=%s AND session_date=%s AND election=%s AND county=%s AND constituency=%s
-                     AND ward=%s AND poll_station=%s AND stream=%s AND closed_at=%s AND NOT withdrawn
+                     AND ward=%s AND poll_station=%s AND stream=%s
                    LIMIT 1""",
                 (party_code,ref.get('session_date',today_iso()),election,ref.get('county',''),ref.get('constituency',''),
-                 ref.get('ward',''),ref.get('poll_station',''),ref.get('stream',''),row['closed_at']))
+                 ref.get('ward',''),ref.get('poll_station',''),ref.get('stream','')))
     existing=cur.fetchone()
   if existing and existing.get('format_version')==TALLY_REPORT_FORMAT_VERSION and existing.get('closed_at')==row['closed_at']:
    return jsonify({"ok":True,"filename":existing.get('filename') or filename,"already_exists":True})
@@ -6696,7 +6649,7 @@ def deposit_report():
      return jsonify(ok=False,error="The stream was reopened. Refresh the tally page after it closes again."),409
     cur.execute("""INSERT INTO simulation_pdf_reports(party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename,pdf_data,format_version)
      VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-     ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream,closed_at) DO UPDATE SET withdrawn=FALSE,election_title=EXCLUDED.election_title,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
+     ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream) DO UPDATE SET election_title=EXCLUDED.election_title,closed_at=EXCLUDED.closed_at,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
      (party_code,ref.get('session_date',today_iso()),election,title,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),ref.get('poll_station',''),ref.get('stream',''),row['closed_at'] if row else '',now,filename,psycopg.Binary(pdf),TALLY_REPORT_FORMAT_VERSION))
    conn.commit()
  except Exception:
@@ -10048,19 +10001,18 @@ def report_repository():
  resp.headers['Cache-Control']='private, max-age=15'
  return resp
 
-def opening_repository_data(filters,page=1,per_page=50,history=False):
+def opening_repository_data(filters,page=1,per_page=50):
  """Return paginated opening certificates and cascading filter choices."""
  init_repository_db()
  party_code=requested_report_party(filters.get("party_code"))
- version_condition="version_rank>1" if history else "version_rank=1"
- where=[version_condition,"NOT withdrawn"];params=[]
+ where=[];params=[]
  if party_code!="ALL":
   where.append("party_code=%s");params.append(party_code)
  for key in ("county","constituency","ward","poll_station","stream"):
   value=(filters.get(key) or "").strip()
   if value:
    where.append(f"{key}=%s");params.append(value)
- base=" WHERE "+" AND ".join(where)
+ base=(" WHERE "+" AND ".join(where)) if where else ""
  offset=(page-1)*per_page
  choices={"counties":[],"constituencies":[],"wards":[],"stations":[],"streams":[]}
  specs=[("counties","county",()),("constituencies","constituency",("county",)),
@@ -10069,23 +10021,23 @@ def opening_repository_data(filters,page=1,per_page=50,history=False):
         ("streams","stream",("county","constituency","ward","poll_station"))]
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_opening_pdf_report_versions{base}",params)
+   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_opening_pdf_reports{base}",params)
    total=int(cur.fetchone()["n"] or 0)
    cur.execute(f"""SELECT id,party_code,session_date,county,constituency,ward,poll_station,stream,
                     opened_at,deposited_at,filename
-                   FROM simulation_opening_pdf_report_versions{base}
+                   FROM simulation_opening_pdf_reports{base}
                    ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
    rows=cur.fetchall()
    for output,column,parents in specs:
-    choice_where=[version_condition,"NOT withdrawn"];choice_params=[]
+    choice_where=[];choice_params=[]
     if party_code!="ALL":
      choice_where.append("party_code=%s");choice_params.append(party_code)
     for parent in parents:
      value=(filters.get(parent) or "").strip()
      if value:
       choice_where.append(f"{parent}=%s");choice_params.append(value)
-    clause=" WHERE "+" AND ".join(choice_where)+" AND "
-    cur.execute(f"SELECT DISTINCT {column} AS value FROM simulation_opening_pdf_report_versions{clause}COALESCE({column},'')<>'' ORDER BY {column}",choice_params)
+    clause=(" WHERE "+" AND ".join(choice_where)+" AND ") if choice_where else " WHERE "
+    cur.execute(f"SELECT DISTINCT {column} AS value FROM simulation_opening_pdf_reports{clause}COALESCE({column},'')<>'' ORDER BY {column}",choice_params)
     choices[output]=[item["value"] for item in cur.fetchall()]
  return rows,total,choices
 
@@ -10095,7 +10047,6 @@ def opening_report_repository():
   return redirect(url_for("repository_admin_login",next=request.full_path))
  filters={key:(request.args.get(key) or "").strip() for key in ("county","constituency","ward","poll_station","stream")}
  filters["party_code"]=requested_report_party()
- history=request.args.get("view")=="history"
  try:page=max(1,int(request.args.get("page","1")))
  except Exception:page=1
  per_page=50;rows=[];total=0;pages=1;error=""
@@ -10104,18 +10055,18 @@ def opening_report_repository():
   error="Central opening-report repository requires DATABASE_URL (shared PostgreSQL)."
  else:
   try:
-   rows,total,choices=opening_repository_data(filters,page,per_page,history=history)
+   rows,total,choices=opening_repository_data(filters,page,per_page)
    pages=max(1,(total+per_page-1)//per_page)
    if page>pages:
-    page=pages;rows,total,choices=opening_repository_data(filters,page,per_page,history=history)
+    page=pages;rows,total,choices=opening_repository_data(filters,page,per_page)
   except Exception:
    app.logger.exception("Opening report repository could not be loaded")
    error="The opening report database is temporarily unavailable. Please retry shortly."
- response=app.make_response(render_template("opening_report_repository.html",rows=rows,total=total,history=history,
+ response=app.make_response(render_template("opening_report_repository.html",rows=rows,total=total,
   page=page,pages=pages,per_page=per_page,filters=filters,error=error,is_admin=repository_admin_logged_in(),
   counties=choices["counties"],constituencies=choices["constituencies"],wards=choices["wards"],
   stations=choices["stations"],streams=choices["streams"]))
- response.headers["Cache-Control"]="private, no-store"
+ response.headers["Cache-Control"]="private, max-age=10"
  return response
 
 @app.get("/opening-report-repository/pdf/<int:report_id>")
@@ -10126,7 +10077,7 @@ def opening_repository_pdf(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute("SELECT filename,pdf_data FROM simulation_opening_pdf_reports WHERE id=%s AND NOT withdrawn",(report_id,));row=cur.fetchone()
+   cur.execute("SELECT filename,pdf_data FROM simulation_opening_pdf_reports WHERE id=%s",(report_id,));row=cur.fetchone()
  if not row:return Response("Opening report not found",status=404)
  data=bytes(row["pdf_data"])
  return Response(data,mimetype="application/pdf",headers={"Content-Disposition":f'inline; filename="{row["filename"]}"',"Content-Length":str(len(data)),"Cache-Control":"private, max-age=3600"})
@@ -10139,7 +10090,7 @@ def opening_repository_download(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute("SELECT filename,pdf_data FROM simulation_opening_pdf_reports WHERE id=%s AND NOT withdrawn",(report_id,));row=cur.fetchone()
+   cur.execute("SELECT filename,pdf_data FROM simulation_opening_pdf_reports WHERE id=%s",(report_id,));row=cur.fetchone()
  if not row:return Response("Opening report not found",status=404)
  data=bytes(row["pdf_data"])
  return Response(data,mimetype="application/pdf",headers={"Content-Disposition":f'attachment; filename="{row["filename"]}"',"Content-Length":str(len(data)),"Cache-Control":"private, max-age=3600"})
@@ -10194,7 +10145,7 @@ def opening_repository_email(report_id):
  with repository_db() as conn:
   with conn.cursor() as cur:
    cur.execute("""SELECT filename,pdf_data,party_code,county,constituency,ward,poll_station,stream
-                  FROM simulation_opening_pdf_reports WHERE id=%s AND NOT withdrawn""",(report_id,))
+                  FROM simulation_opening_pdf_reports WHERE id=%s""",(report_id,))
    row=cur.fetchone()
  if not row:return jsonify({"ok":False,"error":"Opening report not found."}),404
  area=" / ".join(str(row.get(key) or "") for key in ("county","constituency","ward","poll_station","stream"))
@@ -10208,9 +10159,9 @@ def opening_repository_delete(report_id):
  if not DATABASE_URL:return Response("Repository unavailable",status=503)
  init_repository_db()
  with repository_db() as conn:
-  with conn.cursor() as cur:cur.execute("UPDATE simulation_opening_pdf_reports SET withdrawn=TRUE,pdf_data=decode('', 'hex') WHERE id=%s",(report_id,))
+  with conn.cursor() as cur:cur.execute("DELETE FROM simulation_opening_pdf_reports WHERE id=%s",(report_id,))
   conn.commit()
- return redirect(url_for("opening_report_repository",view="history" if request.form.get("view")=="history" else None))
+ return redirect(url_for("opening_report_repository"))
 
 @app.get("/report-repository/<election>")
 def report_repository_category(election):
@@ -10221,24 +10172,23 @@ def report_repository_category(election):
  if not DATABASE_URL:return Response('Repository unavailable',status=503)
  filters={k:(request.args.get(k,'') or '').strip() for k in ('county','constituency','ward','poll_station','stream')}
  filters['party_code']=requested_report_party()
- history=request.args.get('view')=='history'
  try: page=max(1,int(request.args.get('page','1')))
  except Exception: page=1
  per_page=50
  error=''; rows=[]; total=0; pages=1; filter_sets={'counties':[],'constituencies':[],'wards':[],'stations':[],'streams':[]}
  try:
   init_repository_db()
-  rows,total=repository_category_rows(election,filters,page,per_page,history=history)
+  rows,total=repository_category_rows(election,filters,page,per_page)
   pages=max(1,(total+per_page-1)//per_page)
   if page>pages:
-   page=pages; rows,total=repository_category_rows(election,filters,page,per_page,history=history)
+   page=pages; rows,total=repository_category_rows(election,filters,page,per_page)
   filter_sets=repository_filter_sets(election,filters)
  except Exception:
   app.logger.exception('Report repository category could not be loaded: %s',election)
   error='The report database is temporarily unavailable. Please retry shortly or check the Render database connection.'
  report_tabs=[('governor','Gubernatorial'),('senator','Senatorial'),('woman_rep','Women Rep'),('mna','MNA'),('mca','MCA')]
- resp=app.make_response(render_template('report_repository_category.html',election=election,history=history,title=allowed[election]+' Reports',report_tabs=report_tabs,rows=rows,total=total,page=page,pages=pages,per_page=per_page,filters=filters,counties=filter_sets['counties'],constituencies=filter_sets['constituencies'],wards=filter_sets['wards'],stations=filter_sets['stations'],streams=filter_sets['streams'],is_admin=repository_admin_logged_in(),error=error))
- resp.headers['Cache-Control']='private, no-store'
+ resp=app.make_response(render_template('report_repository_category.html',election=election,title=allowed[election]+' Reports',report_tabs=report_tabs,rows=rows,total=total,page=page,pages=pages,per_page=per_page,filters=filters,counties=filter_sets['counties'],constituencies=filter_sets['constituencies'],wards=filter_sets['wards'],stations=filter_sets['stations'],streams=filter_sets['streams'],is_admin=repository_admin_logged_in(),error=error))
+ resp.headers['Cache-Control']='private, max-age=10'
  return resp
 
 @app.post("/report-repository/delete/<int:report_id>")
@@ -10249,167 +10199,15 @@ def repository_delete(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT id,election,filename FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT id,election,filename FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
    if not r:return Response('Report not found',status=404)
-   cur.execute("UPDATE simulation_pdf_reports SET withdrawn=TRUE,pdf_data=decode('', 'hex') WHERE id=%s",(report_id,))
+   cur.execute('DELETE FROM simulation_pdf_reports WHERE id=%s',(report_id,))
   conn.commit()
  invalidate_repository_cache()
  election=(r.get('election') or '').strip()
  if election in {k for k,_,_ in ELECTIONS}:
   return redirect(url_for('report_repository_category',election=election))
  return redirect(url_for('report_repository'))
-
-_HISTORY_PHOTO_VERSION = "history-inline-photos-v2"
-_HISTORY_CANDIDATE_ID = re.compile(r"(?<![A-Z0-9-])(?:[A-Z0-9]+-)?CAND-\d+(?![A-Z0-9-])", re.I)
-_HISTORY_COVER_TEXT = "The archived tally and certification pages follow this cover."
-
-def history_cover_photos(document, page):
- """Recover the existing cover's photos using their printed candidate IDs."""
- photos={}
- images=page.get_image_info(xrefs=True)
- for match in _HISTORY_CANDIDATE_ID.finditer(page.get_text()):
-  for label in page.search_for(match.group()):
-   matches=[image for image in images if image["xref"]
-            and image["bbox"][2]<label.x0
-            and image["bbox"][1] <= (label.y0+label.y1)/2 <= image["bbox"][3]]
-   if len(matches)==1:
-    photos[match.group().upper()]=document.extract_image(matches[0]["xref"])["image"]
- return photos
-
-def history_tally_photo_cells(page, fitz):
- """Find empty photo cells in candidate tally rows identified by candidate ID."""
- images=[fitz.Rect(image["bbox"]) for image in page.get_image_info()]
- cells=[]
- tally_found=False
- for table in page.find_tables(strategy="lines_strict").tables:
-  values=table.extract()
-  for index,header in enumerate(values):
-   titles=[re.sub(r"\s+"," ",str(value or "").strip().lower()) for value in header]
-   if titles[:4]==["rank","photo","candidate","votes"]:
-    tally_found=True
-    break
-  else:
-   continue
-  for row,layout in zip(values[index+1:],table.rows[index+1:]):
-   identity=_HISTORY_CANDIDATE_ID.findall(row[2] or "")
-   if len(identity)!=1 or not re.fullmatch(r"#?\s*\d+",(row[0] or "").strip()):
-    continue
-   if not layout.cells[1]:
-    continue
-   cell=fitz.Rect(layout.cells[1])
-   if not any(cell.contains(image.tl) and cell.intersects(image) for image in images):
-    cells.append((identity[0].upper(),cell))
- return tally_found,cells
-
-def add_history_report_photos(report):
- """Place photos beside saved counts, keeping the original tally and certification."""
- import fitz
- with fitz.open(stream=report["pdf_data"],filetype="pdf") as document:
-  photos={}
-  first_tally_page=0
-  if report["format_version"]=="history-cover-v1":
-   while first_tally_page<len(document):
-    page=document[first_tally_page]
-    text=page.get_text()
-    if first_tally_page==0:
-     if _HISTORY_COVER_TEXT not in text:
-      raise ValueError("Archived photo cover could not be identified.")
-    elif ("REPORT LOCATION IDENTIFICATION" in text
-          or ("County" in text and "Constituency" in text)
-          or history_tally_photo_cells(page,fitz)[0]):
-     break
-    photos.update(history_cover_photos(document,page))
-    first_tally_page+=1
-  placements=[]
-  tally_found=False
-  for page_number in range(first_tally_page,len(document)):
-   found,cells=history_tally_photo_cells(document[page_number],fitz)
-   tally_found=tally_found or found
-   placements.extend((page_number,identity,cell) for identity,cell in cells)
-  if not tally_found:
-   raise ValueError("Archived PDF has no identifiable tally table.")
-
-  missing={identity for _,identity,_ in placements if identity not in photos}
-  if missing:
-   catalogue=candidate_portal_catalog(report,report["party_code"],background=True)
-   roster={candidate["candidate_id"].upper():candidate
-           for candidate in catalogue.get(report["election"],[])}
-   deadline=time.monotonic()+6
-   for identity in sorted(missing):
-    candidate=roster.get(identity) or roster.get(report["party_code"]+"-"+identity) or {}
-    source=candidate.get("photo_url")
-    if source:
-     photo=_pdf_photo(source,deadline)
-     if photo is None:
-      raise RuntimeError("Candidate photo temporarily unavailable.")
-     photos[identity]=photo._source_buffer.getvalue()
-
-  for page_number,identity,cell in placements:
-   image=photos.get(identity)
-   if image:
-    cell=fitz.Rect(cell.x0+2,cell.y0+1,cell.x1-2,cell.y1-1)
-    if not cell.is_empty:
-     document[page_number].insert_image(cell,stream=image,keep_proportion=True)
-
-  first=document[first_tally_page]
-  banner=active_brand_asset_path(report["party_code"],report=True)
-  # The modern renderer already embeds this banner at the top of its first page.
-  if not any(fitz.Rect(image["bbox"]).width>first.rect.width*0.5
-             and image["bbox"][1]<first.rect.height*0.15 for image in first.get_image_info()):
-   media=first.mediabox
-   banner_height=86
-   first.set_mediabox(fitz.Rect(media.x0,media.y0,media.x1,media.y1+banner_height))
-   first.insert_image(fitz.Rect(20,4,first.rect.width-20,banner_height-4),filename=banner)
-  if first_tally_page:
-   document.delete_pages(0,first_tally_page-1)
-  return document.tobytes(garbage=3,deflate=True)
-
-
-def upgrade_one_history_report(retry_after):
- init_repository_db()
- with repository_db() as conn, conn.cursor() as cur:
-  cur.execute("SET LOCAL statement_timeout = '2s'")
-  cur.execute("""SELECT reports.id,reports.party_code,reports.election,reports.election_title,
-                        reports.county,reports.constituency,reports.ward,reports.poll_station,
-                        reports.stream,reports.closed_at,reports.deposited_at,reports.format_version,
-                        reports.pdf_data
-                 FROM simulation_pdf_reports reports
-                 JOIN simulation_pdf_report_versions versions ON versions.id=reports.id
-                 WHERE versions.version_rank>1 AND NOT reports.withdrawn
-                   AND reports.format_version<>%s AND NOT (reports.id=ANY(%s))
-                   AND octet_length(reports.pdf_data)<=%s
-                 ORDER BY reports.id DESC LIMIT 1""",
-              (_HISTORY_PHOTO_VERSION,list(retry_after),20*1024*1024))
-  report=cur.fetchone()
- if report is None:
-  return False
- try:
-  pdf=add_history_report_photos(report)
-  with repository_db() as conn, conn.cursor() as cur:
-   cur.execute("SET LOCAL lock_timeout = '500ms'")
-   cur.execute("SET LOCAL statement_timeout = '2s'")
-   cur.execute("""UPDATE simulation_pdf_reports SET pdf_data=%s,format_version=%s
-                  WHERE id=%s AND NOT withdrawn AND format_version=%s AND deposited_at=%s""",
-               (psycopg.Binary(pdf),_HISTORY_PHOTO_VERSION,report["id"],
-                report["format_version"],report["deposited_at"]))
- except Exception as exc:
-  retry_after[report["id"]]=time.monotonic()+300
-  app.logger.warning("Archived closing report %s photo update will retry: %s",report["id"],exc)
- return True
-
-def run_history_report_photo_backfill():
- """Process one archived PDF at a time, outside request threads."""
- retry_after={}
- time.sleep(45)
- while True:
-  retry_after={key:deadline for key,deadline in retry_after.items() if deadline>time.monotonic()}
-  try:
-   updated=upgrade_one_history_report(retry_after)
-  except Exception:
-   app.logger.exception("Archived closing report photo backfill will retry")
-   updated=False
-  time.sleep(45 if updated else 120)
-
 
 @app.get("/report-repository/pdf/<int:report_id>")
 def repository_pdf(report_id):
@@ -10419,10 +10217,10 @@ def repository_pdf(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
  if not r:return Response('Report not found',status=404)
  data=bytes(r['pdf_data'])
- resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'inline; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, no-cache'})
+ resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'inline; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, max-age=3600'})
  return resp
 
 @app.get("/report-repository/download/<int:report_id>")
@@ -10433,10 +10231,10 @@ def repository_download(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
  if not r:return Response('Report not found',status=404)
  data=bytes(r['pdf_data'])
- resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'attachment; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, no-cache'})
+ resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'attachment; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, max-age=3600'})
  return resp
 
 
@@ -10450,7 +10248,7 @@ def repository_email(report_id):
  with repository_db() as conn:
   with conn.cursor() as cur:
    cur.execute("""SELECT filename,pdf_data,party_code,election,election_title,county,constituency,ward,poll_station,stream
-                  FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn""",(report_id,))
+                  FROM simulation_pdf_reports WHERE id=%s""",(report_id,))
    row=cur.fetchone()
  if not row:return jsonify({"ok":False,"error":"Report not found."}),404
  area=" / ".join(str(row.get(key) or "") for key in ("county","constituency","ward","poll_station","stream"))
@@ -10474,7 +10272,7 @@ def render_opening_report_pdf(row,position_rows):
  warning_style=ParagraphStyle("OpeningWarning",parent=styles["BodyText"],fontSize=10,
                               leading=13,alignment=TA_CENTER,textColor=colors.HexColor("#a84c00"),spaceAfter=10)
  story=[]
- header_path=active_brand_asset_path(row["party_code"] if "party_code" in row.keys() else None,report=True)
+ header_path=active_brand_asset_path()
  if os.path.isfile(header_path):
   try:
    story.extend([RLImage(header_path,width=181*mm,height=31*mm,kind="proportional"),Spacer(1,4*mm)])
@@ -10580,11 +10378,10 @@ def deposit_opening_report_snapshot(snapshot):
                    party_code,session_date,county,constituency,ward,poll_station,stream,
                    opened_at,deposited_at,filename,pdf_data)
                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                  ON CONFLICT(party_code,session_date,county,constituency,ward,poll_station,stream,opened_at)
-                  DO UPDATE SET
+                  ON CONFLICT(party_code,session_date,county,constituency,ward,poll_station,stream)
+                  DO UPDATE SET opened_at=EXCLUDED.opened_at,
                     deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,
-                    pdf_data=EXCLUDED.pdf_data
-                  WHERE NOT simulation_opening_pdf_reports.withdrawn""",
+                    pdf_data=EXCLUDED.pdf_data""",
                (party_code,snapshot.get("session_date") or today_iso(),geo["county"],geo["constituency"],geo["ward"],
                 geo["poll_station"],geo["stream"],snapshot.get("opened_at") or "",deposited_at,
                 filename,psycopg.Binary(pdf)))
@@ -10596,7 +10393,7 @@ def defer_opening_report_deposit(snapshot):
  snapshot=dict(snapshot or {})
  snapshot.setdefault("party_code",active_report_party_code())
  key=tuple(str(snapshot.get(name) or "") for name in (
-  "party_code","session_date","county","constituency","ward","poll_station","stream","opened_at"
+  "party_code","session_date","county","constituency","ward","poll_station","stream"
  ))
  if not snapshot.get("poll_station") or not snapshot.get("stream"):
   return False
@@ -10732,8 +10529,7 @@ def email_tally():
      cur.execute("""SELECT filename,pdf_data FROM simulation_pdf_reports
                     WHERE party_code=%s AND format_version=%s AND session_date=%s AND election=%s
                       AND county=%s AND constituency=%s AND ward=%s AND poll_station=%s AND stream=%s
-                      AND NOT withdrawn
-                    ORDER BY NULLIF(closed_at,'')::timestamptz DESC NULLS LAST,id DESC LIMIT 1""",
+                    ORDER BY deposited_at DESC,id DESC LIMIT 1""",
                  (active_report_party_code(),TALLY_REPORT_FORMAT_VERSION,ref.get('session_date',today_iso()),
                   election,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),station,stream))
      stored=cur.fetchone()
@@ -10940,16 +10736,8 @@ def run_electronic_stream_closer():
   time.sleep(10)
 
 
-def refresh_presentation_brand():
- while True:
-  active_party_brand()
-  time.sleep(10)
-
-
 if DATABASE_URL:
- threading.Thread(target=refresh_presentation_brand,name="presentation-brand-refresh",daemon=True).start()
  threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
- threading.Thread(target=run_history_report_photo_backfill,name="history-report-photos",daemon=True).start()
 
 
 # Begin warming database + Kobo voter tallies as soon as each Render worker is

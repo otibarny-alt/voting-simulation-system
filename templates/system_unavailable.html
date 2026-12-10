@@ -16,7 +16,7 @@
 </head>
 <body>
  <main class="card" role="alert">
-  <img class="banner" src="/static/voter_lookup_verification_banner_v23_212.png" alt="ODM Voters Verification System">
+  <img class="banner" src="/voter-lookup-banner-v23-212.png" alt="ODM Voters Verification System">
   <section class="body">
    <span class="status">Temporary connection interruption</span>
    <h1>The voting system is reconnecting</h1>
@@ -29,8 +29,7 @@
   </section>
  </main>
  <script>
-  let remaining=15+Math.floor(Math.random()*10);const counter=document.getElementById("countdown"),network=document.getElementById("network");
-  counter.textContent=remaining;
+  let remaining=15;const counter=document.getElementById("countdown"),network=document.getElementById("network");
   function showNetwork(){const connected=navigator.onLine;network.textContent=connected?"connected":"offline";network.className=connected?"online":"offline"}
   showNetwork();addEventListener("online",()=>{showNetwork();setTimeout(()=>location.reload(),800)});addEventListener("offline",showNetwork);
   setInterval(()=>{remaining-=1;counter.textContent=Math.max(remaining,0);if(remaining<=0)location.reload()},1000);

@@ -1,7 +1,7 @@
 <!doctype html><link rel=stylesheet href=/static/style.css><meta name=viewport content="width=device-width,initial-scale=1">
 <header><b>Central PDF Report Repository</b>{% if is_admin %}<a href="{{ url_for('admin_data_files') }}">Admin Data Files</a><form method="post" action="{{ url_for('repository_admin_logout') }}" style="display:inline"><button type="submit" class="repo-admin-link">Admin Logout</button></form>{% else %}<a href="{{ url_for('repository_admin_login', next=request.full_path) }}">Admin Login</a>{% endif %}</header>
 <div class=demo>TRAINING / SIMULATION ONLY — central archive of formally closed stream reports.</div>
-<div class=wrap><div class="odm-screen-header project-screen-brand"><img src="{{ url_for('party_brand_asset', kind='report') }}" alt="Report and Tallies banner" class="odm-screen-header-image"></div>
+<div class=wrap><div class="odm-screen-header project-screen-brand"><img src="/static/odm_screen_header.png" alt="Orange Democratic Movement" class="odm-screen-header-image"></div>
 <div class="repository-ribbon">{{party_code}} Polling-Station Closing Report Repository</div>
 <nav class="report-category-tabs" aria-label="Report party">
  <a class="report-category-tab{% if party_code=='ODM' %} active{% endif %}" href="{{url_for('report_repository')}}?party_code=ODM">ODM Reports</a>
