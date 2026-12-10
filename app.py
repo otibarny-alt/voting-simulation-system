@@ -32,6 +32,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from PIL import Image as PILImage
 from pypdf import PdfReader, PdfWriter
+from contextlib import nullcontext
 import master_register as master_register
 import import_master_register as master_register_import
 
@@ -867,14 +868,14 @@ def _candidate_catalog_key_lock(cache_key):
  with _CANDIDATE_CATALOG_CACHE_LOCK:
   return _CANDIDATE_CATALOG_KEY_LOCKS.setdefault(cache_key,threading.Lock())
 
-def candidate_portal_catalog(geo, party_code=None):
+def candidate_portal_catalog(geo, party_code=None, *, background=False):
  party_code=str(party_code or active_party_brand().get("code") or "ODM").strip().upper()
  cache_key=(party_code,)+tuple(norm_key(geo.get(k,"")) for k in ("county","constituency","ward"))
  now=time.monotonic()
  cached=_CANDIDATE_CATALOG_CACHE.get(cache_key)
  if cached and now-cached[0] < CANDIDATE_CATALOG_CACHE_SECONDS:
   return copy.deepcopy(cached[1])
- with _candidate_catalog_key_lock(cache_key):
+ with (nullcontext() if background else _candidate_catalog_key_lock(cache_key)):
   # Single-flight the remote catalogue request. Without this guard, concurrent
   # Presidential and MCA refreshes can make identical calls and exhaust the
   # small Render worker while both wait on the candidate service.
@@ -892,7 +893,7 @@ def candidate_portal_catalog(geo, party_code=None):
     "ward":geo.get("ward",""),
     "party_code":party_code
    },
-   timeout=(4,10)
+   timeout=(2,4) if background else (4,10)
   )
   r.raise_for_status()
   payload=r.json()
@@ -10249,6 +10250,121 @@ def repository_delete(report_id):
   return redirect(url_for('report_repository_category',election=election))
  return redirect(url_for('report_repository'))
 
+_HISTORY_COVER_VERSION = "history-cover-v1"
+_HISTORY_CANDIDATE_ID = re.compile(r"(?<![A-Z0-9-])(?:[A-Z0-9]+-)?CAND-\d+(?![A-Z0-9-])", re.I)
+
+def add_history_report_cover(report):
+ """Add branding and verified candidate photos while retaining the archived tally pages."""
+ original=PdfReader(BytesIO(report["pdf_data"]))
+ candidate_ids={}
+ for page in original.pages:
+  for match in _HISTORY_CANDIDATE_ID.finditer(page.extract_text() or ""):
+   candidate_ids.setdefault(match.group().upper(),None)
+
+ roster={}
+ if candidate_ids:
+  catalogue=candidate_portal_catalog(report,report["party_code"],background=True)
+  legacy_matches={}
+  for candidate in catalogue.get(report["election"],[]):
+   candidate_id=candidate["candidate_id"].upper()
+   if candidate_id in candidate_ids:
+    roster[candidate_id]=candidate
+   prefix=report["party_code"]+"-"
+   if candidate_id.startswith(prefix):
+    legacy_id=candidate_id.removeprefix(prefix)
+    legacy_matches.setdefault(legacy_id,[]).append(candidate)
+  for candidate_id in candidate_ids.keys()-roster.keys():
+   matches=legacy_matches.get(candidate_id,[])
+   if len(matches)==1:
+    roster[candidate_id]=matches[0]
+
+ banner=active_brand_asset_path(report["party_code"],report=True)
+ styles=getSampleStyleSheet()
+ body=styles["BodyText"]
+ title=ParagraphStyle("ArchivedReportTitle",parent=styles["Title"],alignment=TA_CENTER)
+ story=[RLImage(banner,width=175*mm,height=35*mm,kind="proportional"),Spacer(1,4*mm),
+        Paragraph(str(escape(report["election_title"]))+" Closing Report",title),
+        Paragraph("TRAINING / SIMULATION ONLY",body),
+        Paragraph(str(escape(report["poll_station"]))+" · "+str(escape(report["stream"])),body),
+        Paragraph("Closed "+str(escape(report["closed_at"] or "time unavailable")),body),
+        Spacer(1,4*mm),Paragraph("Candidate Photos",styles["Heading2"]),
+        Paragraph("The archived tally and certification pages follow this cover.",body)]
+
+ if candidate_ids:
+  rows=[]
+  deadline=time.monotonic()+6
+  attempted=0
+  loaded=0
+  for candidate_id in candidate_ids:
+   candidate=roster.get(candidate_id,{})
+   source=candidate.get("photo_url")
+   photo=_pdf_photo(source,deadline) if source else None
+   attempted+=bool(source)
+   loaded+=bool(photo)
+   identity=Paragraph(str(escape(candidate.get("name") or candidate_id))+
+                      ("<br/>"+str(escape(candidate_id)) if candidate else ""),body)
+   rows.append([photo or Paragraph("Photo unavailable",body),identity])
+  if attempted and not loaded:
+   raise RuntimeError("Candidate photo service returned no images.")
+  photos=Table(rows,colWidths=[38*mm,132*mm],hAlign="LEFT")
+  photos.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+                              ("BOTTOMPADDING",(0,0),(-1,-1),8)]))
+  story.extend([Spacer(1,3*mm),photos])
+ else:
+  story.append(Paragraph("Candidate IDs could not be recovered from this archived PDF.",body))
+
+ cover=BytesIO()
+ SimpleDocTemplate(cover,pagesize=A4,title="Archived Closing Report").build(story)
+ writer=PdfWriter()
+ writer.append(PdfReader(cover),import_outline=False)
+ writer.append(original,import_outline=False)
+ output=BytesIO()
+ writer.write(output)
+ return output.getvalue()
+
+def upgrade_one_history_report(retry_after):
+ init_repository_db()
+ with repository_db() as conn, conn.cursor() as cur:
+  cur.execute("""SELECT reports.id,reports.party_code,reports.election,reports.election_title,
+                        reports.county,reports.constituency,reports.ward,reports.poll_station,
+                        reports.stream,reports.closed_at,reports.deposited_at,reports.format_version,
+                        reports.pdf_data
+                 FROM simulation_pdf_reports reports
+                 JOIN simulation_pdf_report_versions versions ON versions.id=reports.id
+                 WHERE versions.version_rank>1 AND NOT reports.withdrawn
+                   AND reports.format_version<>%s AND NOT (reports.id=ANY(%s))
+                   AND octet_length(reports.pdf_data)<=%s
+                 ORDER BY reports.id DESC LIMIT 1""",
+              (_HISTORY_COVER_VERSION,list(retry_after),20*1024*1024))
+  report=cur.fetchone()
+ if report is None:
+  return False
+ try:
+  pdf=add_history_report_cover(report)
+  with repository_db() as conn, conn.cursor() as cur:
+   cur.execute("""UPDATE simulation_pdf_reports SET pdf_data=%s,format_version=%s
+                  WHERE id=%s AND NOT withdrawn AND format_version=%s AND deposited_at=%s""",
+               (psycopg.Binary(pdf),_HISTORY_COVER_VERSION,report["id"],
+                report["format_version"],report["deposited_at"]))
+ except Exception as exc:
+  retry_after[report["id"]]=time.monotonic()+300
+  app.logger.warning("Archived closing report %s cover update will retry: %s",report["id"],exc)
+ return True
+
+def run_history_report_cover_backfill():
+ """Process one archived PDF at a time, outside request threads."""
+ retry_after={}
+ time.sleep(20)
+ while True:
+  retry_after={key:deadline for key,deadline in retry_after.items() if deadline>time.monotonic()}
+  try:
+   updated=upgrade_one_history_report(retry_after)
+  except Exception:
+   app.logger.exception("Archived closing report cover backfill will retry")
+   updated=False
+  time.sleep(15 if updated else 120)
+
+
 @app.get("/report-repository/pdf/<int:report_id>")
 def repository_pdf(report_id):
  if not repository_admin_logged_in():
@@ -10260,7 +10376,7 @@ def repository_pdf(report_id):
    cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
  if not r:return Response('Report not found',status=404)
  data=bytes(r['pdf_data'])
- resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'inline; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, max-age=3600'})
+ resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'inline; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, no-cache'})
  return resp
 
 @app.get("/report-repository/download/<int:report_id>")
@@ -10274,7 +10390,7 @@ def repository_download(report_id):
    cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
  if not r:return Response('Report not found',status=404)
  data=bytes(r['pdf_data'])
- resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'attachment; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, max-age=3600'})
+ resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'attachment; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, no-cache'})
  return resp
 
 
@@ -10780,6 +10896,7 @@ def run_electronic_stream_closer():
 
 if DATABASE_URL:
  threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
+ threading.Thread(target=run_history_report_cover_backfill,name="history-report-cover",daemon=True).start()
 
 
 # Begin warming database + Kobo voter tallies as soon as each Render worker is
