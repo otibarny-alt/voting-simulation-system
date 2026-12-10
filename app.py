@@ -90,7 +90,7 @@ SMTP_FROM_EMAIL=os.getenv("SMTP_FROM_EMAIL",SMTP_USERNAME).strip()
 SMTP_FROM_NAME=os.getenv("SMTP_FROM_NAME","ODM Training Tally Reports").strip()
 SMTP_USE_TLS=os.getenv("SMTP_USE_TLS","true").strip().lower() not in ("0","false","no")
 SMTP_USE_SSL=os.getenv("SMTP_USE_SSL","false").strip().lower() in ("1","true","yes")
-TALLY_REPORT_FORMAT_VERSION="V23.223-cumulative-reclose-v2"
+TALLY_REPORT_FORMAT_VERSION="V23.223-cumulative-reclose-v2-report-banner"
 
 ELECTIONS=[
  ("governor","Governor",6),("senator","Senator",6),
@@ -146,7 +146,7 @@ AGENTS_LOGIN = os.getenv("AGENTS_LOGIN_FILENAME", "agents_login.csv")
 DATA_UPLOAD_DIR = os.getenv("DATA_UPLOAD_DIR", "").strip()
 VOTING_OPEN_TIME = os.getenv("VOTING_OPEN_TIME", "").strip()
 VOTING_CLOSE_TIME = os.getenv("VOTING_CLOSE_TIME", "").strip()
-REPORT_HEADER_IMAGE_URL = os.getenv("REPORT_HEADER_IMAGE_URL", "/static/odm_report_header.png").strip()
+REPORT_HEADER_IMAGE_URL = os.getenv("REPORT_HEADER_IMAGE_URL", "/party-brand/asset/report").strip()
 KOBO_BASE_URL = os.getenv("KOBO_BASE_URL", "https://kf.kobotoolbox.org").rstrip("/")
 MEMBERSHIP_ASSET_UID = os.getenv("MEMBERSHIP_ASSET_UID", "").strip()
 KOBO_API_TOKEN = os.getenv("KOBO_API_TOKEN", "").strip()
@@ -438,10 +438,11 @@ def active_party_brand(force=False):
   return dict(value)
 
 
-def active_brand_asset_path(party_code=None):
+def active_brand_asset_path(party_code=None, *, report=False):
  code=str(party_code or "").strip().upper()
  brand=dict(PARTY_BRANDS.get(code)) if code in PARTY_BRANDS else active_party_brand()
- return os.path.join(app.root_path,"static",brand["header_file"])
+ filename="nomination_reports_banner.png" if report and brand["code"]=="ODM" else brand["header_file"]
+ return os.path.join(app.root_path,"static",filename)
 
 
 def active_brand_header_url():
@@ -537,7 +538,7 @@ def main_navigation_dashboard():
 @app.get("/party-brand/asset/<kind>")
 def party_brand_asset(kind):
  if kind not in {"header","screen","report","pdf"}:return Response("Not found",status=404)
- return send_file(active_brand_asset_path(),max_age=60,conditional=True)
+ return send_file(active_brand_asset_path(report=kind=="report"),max_age=60,conditional=True)
 
 
 @app.route("/admin/party-branding",methods=["GET","POST"])
@@ -6273,10 +6274,7 @@ def render_tally_pdf_reportlab(report_html, ref=None):
  body_style=ParagraphStyle("FallbackBody",parent=styles["BodyText"],fontSize=8.2,leading=10)
  small_style=ParagraphStyle("FallbackSmall",parent=body_style,fontSize=7.4,leading=9)
  story=[]
- # odm_report_header.png in an older build was truncated. Use the validated
- # screen header and verify it before ReportLab receives it; branding must
- # never be allowed to abort all five nomination-report deposits.
- header_path=active_brand_asset_path(ref.get("party_code"))
+ header_path=active_brand_asset_path(ref.get("party_code"),report=True)
  try:
   with PILImage.open(header_path) as header_check:header_check.verify()
   story.extend([RLImage(header_path,width=190*mm,height=31*mm,kind="proportional"),Spacer(1,2*mm)])
@@ -6401,7 +6399,7 @@ def render_tally_pdf(report_html, ref=None):
  """
  pdf_header_html=""
  try:
-  header_path=active_brand_asset_path()
+  header_path=active_brand_asset_path(ref.get("party_code"),report=True)
   if os.path.isfile(header_path):
    import base64
    with open(header_path,"rb") as f: header_b64=base64.b64encode(f.read()).decode("ascii")
@@ -10279,7 +10277,7 @@ def render_opening_report_pdf(row,position_rows):
  warning_style=ParagraphStyle("OpeningWarning",parent=styles["BodyText"],fontSize=10,
                               leading=13,alignment=TA_CENTER,textColor=colors.HexColor("#a84c00"),spaceAfter=10)
  story=[]
- header_path=active_brand_asset_path()
+ header_path=active_brand_asset_path(row["party_code"] if "party_code" in row.keys() else None,report=True)
  if os.path.isfile(header_path):
   try:
    story.extend([RLImage(header_path,width=181*mm,height=31*mm,kind="proportional"),Spacer(1,4*mm)])
