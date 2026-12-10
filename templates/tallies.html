@@ -3,7 +3,7 @@
 <div class=demo>TRAINING / SIMULATION ONLY — these are demo counts.</div>
 <div class=wrap>
 <div class="odm-screen-header project-screen-brand">
- <img src="/static/odm_screen_header.png" alt="Orange Democratic Movement" class="odm-screen-header-image">
+ <img src="{{ report_header_image_url or url_for('party_brand_asset', kind='report') }}" alt="Orange Democratic Movement" class="odm-screen-header-image">
 </div>
 
 <div id="repository-sync" data-closed-at="{{ report_closed_at }}" class="card" style="border:2px solid #ef7d00">
