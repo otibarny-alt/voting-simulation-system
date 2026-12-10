@@ -90,7 +90,7 @@ SMTP_FROM_EMAIL=os.getenv("SMTP_FROM_EMAIL",SMTP_USERNAME).strip()
 SMTP_FROM_NAME=os.getenv("SMTP_FROM_NAME","ODM Training Tally Reports").strip()
 SMTP_USE_TLS=os.getenv("SMTP_USE_TLS","true").strip().lower() not in ("0","false","no")
 SMTP_USE_SSL=os.getenv("SMTP_USE_SSL","false").strip().lower() in ("1","true","yes")
-TALLY_REPORT_FORMAT_VERSION="V23.223-cumulative-reclose"
+TALLY_REPORT_FORMAT_VERSION="V23.223-cumulative-reclose-v2"
 
 ELECTIONS=[
  ("governor","Governor",6),("senator","Senator",6),
@@ -2989,6 +2989,7 @@ def opening_time_check(ts,expected):
  if not ts or not expected:return "SCHEDULE NOT CONFIGURED"
  try:
   actual=datetime.fromisoformat(str(ts))
+  actual=actual.astimezone(KENYA_TZ) if actual.tzinfo else actual.replace(tzinfo=KENYA_TZ)
   parts=[int(part) for part in str(expected).strip().split(":")]
   hour,minute=parts[0],parts[1]
   second=parts[2] if len(parts)>2 else 0
@@ -3257,35 +3258,40 @@ def authoritative_precast_voter_count(ref,before_opened_at=None):
  return max(event_count,status_count,reconciled_count)
 
 def cumulative_electronic_tally(cur,ref,before=None):
- """Reconcile a stream's durable ballots with the last available certification."""
+ """Compare durable events with each eligible certificate for this stream."""
  key=(ref["session_date"],ref["poll_station"],ref["stream"],ref.get("county") or "",
       ref.get("constituency") or "",ref.get("ward") or "")
- cur.execute("""WITH baseline AS (
-   SELECT DISTINCT ON (LOWER(election),candidate_id)
-          LOWER(election) AS election,candidate_id,candidate_name,votes,certified_at::timestamptz AS certified_at
+ cur.execute("""WITH certificates AS (
+   SELECT LOWER(t.election) AS election,t.candidate_id,t.candidate_name,t.votes,
+          t.certified_at::timestamptz AS certified_at
    FROM simulation_certified_stream_tallies t
-   WHERE session_date<=%s AND poll_station=%s AND stream=%s
-     AND county=%s AND constituency=%s AND ward=%s AND candidate_id<>'__SKIP__'
+   WHERE t.session_date<=%s AND t.poll_station=%s AND t.stream=%s
+     AND t.county=%s AND t.constituency=%s AND t.ward=%s AND t.candidate_id<>'__SKIP__'
      AND (%s::timestamptz IS NULL OR t.certified_at::timestamptz < %s::timestamptz)
      AND NOT EXISTS (
        SELECT 1 FROM simulation_paper_tally_submissions p
        WHERE p.session_date=t.session_date AND p.poll_station=t.poll_station AND p.stream=t.stream
          AND p.county=t.county AND p.constituency=t.constituency AND p.ward=t.ward)
-   ORDER BY LOWER(election),candidate_id,session_date DESC,certified_at::timestamptz DESC
   ), events AS (
-   SELECT LOWER(e.election) AS election,e.candidate_id,MAX(e.candidate_name) AS candidate_name,
-          COUNT(*) AS total,COUNT(*) FILTER (WHERE e.recorded_at::timestamptz>b.certified_at) AS newer
-   FROM simulation_dashboard_vote_events e LEFT JOIN baseline b
-     ON b.election=LOWER(e.election) AND b.candidate_id=e.candidate_id
+   SELECT LOWER(e.election) AS election,e.candidate_id,e.candidate_name,
+          e.recorded_at::timestamptz AS recorded_at
+   FROM simulation_dashboard_vote_events e
    WHERE e.session_date<=%s AND e.poll_station=%s AND e.stream=%s
      AND e.county=%s AND e.constituency=%s AND e.ward=%s AND e.candidate_id<>'__SKIP__'
      AND (%s::timestamptz IS NULL OR e.recorded_at::timestamptz < %s::timestamptz)
-   GROUP BY LOWER(e.election),e.candidate_id
+  ), estimates AS (
+   SELECT election,candidate_id,MAX(candidate_name) AS candidate_name,COUNT(*) AS votes
+     FROM events GROUP BY election,candidate_id
+   UNION ALL
+   SELECT c.election,c.candidate_id,c.candidate_name,c.votes + (
+     SELECT COUNT(*) FROM events e
+     WHERE e.election=c.election AND e.candidate_id=c.candidate_id AND e.recorded_at>c.certified_at
+   ) AS votes
+   FROM certificates c
   )
-  SELECT election,0 AS candidate,candidate_id,COALESCE(e.candidate_name,b.candidate_name) AS candidate_name,
-         GREATEST(COALESCE(e.total,0),COALESCE(b.votes,0)+COALESCE(e.newer,0)) AS votes
-  FROM events e FULL JOIN baseline b USING(election,candidate_id)
-  ORDER BY election,candidate_id""",(*key,before,before,*key,before,before))
+  SELECT election,0 AS candidate,candidate_id,MAX(candidate_name) AS candidate_name,MAX(votes) AS votes
+  FROM estimates GROUP BY election,candidate_id ORDER BY election,candidate_id""",
+             (*key,before,before,*key,before,before))
  return cur.fetchall()
 
 
@@ -3302,7 +3308,7 @@ def store_electronic_certification(cur,ref):
     DO UPDATE SET votes=EXCLUDED.votes,candidate_name=EXCLUDED.candidate_name,certified_at=EXCLUDED.certified_at""",
     (*key,row["election"],row["candidate_id"],row["candidate_name"],row["votes"]))
  cur.execute("""UPDATE simulation_terminal_locks
-                SET voting_method='electronic',cumulative_certified_close=closed_at
+                SET voting_method='electronic',cumulative_certified_close=closed_at || '|v2'
                 WHERE session_date=%s AND poll_station=%s AND stream=%s AND closed_at IS NOT NULL""",
              (ref["session_date"],ref["poll_station"],ref["stream"]))
 
@@ -4745,7 +4751,7 @@ def _certified_dashboard_snapshot(election):
                       certified_at DESC,session_date DESC
                    ), stream_methods AS (
                     SELECT s.*,COALESCE(l.voting_method='electronic' AND l.closed_at IS NOT NULL
-                      AND l.cumulative_certified_close=l.closed_at,FALSE) AS cumulative_electronic
+                      AND l.cumulative_certified_close=l.closed_at || '|v2',FALSE) AS cumulative_electronic
                     FROM latest_streams s LEFT JOIN simulation_terminal_locks l
                       USING(session_date,poll_station,stream)
                    ), certified_votes AS (
@@ -5996,7 +6002,7 @@ def tallies():
     latest=cur.fetchone()
     if not latest or latest["closed_at"]!=row["closed_at"]:
      return redirect(url_for("stream_control"))
-    repaired=latest["cumulative_certified_close"]!=latest["closed_at"]
+    repaired=latest["cumulative_certified_close"]!=latest["closed_at"]+"|v2"
     if repaired:
      store_electronic_certification(cur,lock)
    if repaired:
@@ -10695,7 +10701,7 @@ def repair_closed_electronic_results():
   guard_reset_writes(conn)
   cur.execute("""SELECT l.session_date,l.county,l.constituency,l.ward,l.poll_station,l.stream
    FROM simulation_terminal_locks l
-   WHERE l.closed_at IS NOT NULL AND l.cumulative_certified_close IS DISTINCT FROM l.closed_at
+   WHERE l.closed_at IS NOT NULL AND l.cumulative_certified_close IS DISTINCT FROM (l.closed_at || '|v2')
     AND NOT EXISTS (SELECT 1 FROM simulation_terminal_locks newer
        WHERE newer.poll_station=l.poll_station AND newer.stream=l.stream
          AND newer.county IS NOT DISTINCT FROM l.county AND newer.constituency IS NOT DISTINCT FROM l.constituency
