@@ -767,8 +767,8 @@ def stream_finalization_status():
    with repository_db() as conn:
     with conn.cursor() as cur:
      cur.execute("""SELECT COUNT(DISTINCT election) AS n FROM simulation_pdf_reports
-                    WHERE session_date=%s AND poll_station=%s AND stream=%s""",
-                 (row.get("session_date"),poll_station,stream))
+                    WHERE session_date=%s AND poll_station=%s AND stream=%s AND closed_at=%s AND NOT withdrawn""",
+                 (row.get("session_date"),poll_station,stream,row.get("closed_at")))
      report_row=cur.fetchone()
      reports_generated=int((report_row or {}).get("n") or 0)
   return jsonify({
@@ -1310,8 +1310,23 @@ def init_repository_db():
     # Polling-station and stream names can repeat in different wards/counties.
     # Replace the legacy partial geographic uniqueness rule with the full key.
     cur.execute("ALTER TABLE simulation_pdf_reports DROP CONSTRAINT IF EXISTS simulation_pdf_reports_session_date_election_poll_station_stream_key")
+    cur.execute("ALTER TABLE simulation_pdf_reports DROP CONSTRAINT IF EXISTS simulation_pdf_reports_session_date_election_poll_station_s_key")
     cur.execute("DROP INDEX IF EXISTS uq_sim_pdf_full_geo")
-    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_pdf_party_full_geo ON simulation_pdf_reports(party_code,session_date,election,county,constituency,ward,poll_station,stream)")
+    cur.execute("ALTER TABLE simulation_pdf_reports ADD COLUMN IF NOT EXISTS withdrawn BOOLEAN NOT NULL DEFAULT FALSE")
+    cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_pdf_party_stream_close
+                   ON simulation_pdf_reports(party_code,session_date,election,county,constituency,ward,poll_station,stream,closed_at)""")
+    cur.execute("DROP INDEX IF EXISTS uq_sim_pdf_party_full_geo")
+    cur.execute("""CREATE OR REPLACE VIEW simulation_pdf_report_versions AS
+                   SELECT id,party_code,session_date,election,election_title,county,constituency,
+                          ward,poll_station,stream,closed_at,deposited_at,filename,withdrawn,
+                          ROW_NUMBER() OVER (
+                           PARTITION BY party_code,election,UPPER(TRIM(COALESCE(county,''))),
+                                        UPPER(TRIM(COALESCE(constituency,''))),UPPER(TRIM(COALESCE(ward,''))),
+                                        UPPER(TRIM(poll_station)),UPPER(TRIM(stream))
+                           ORDER BY NULLIF(closed_at,'')::timestamptz DESC NULLS LAST,
+                                    session_date DESC,deposited_at DESC,id DESC
+                          ) AS version_rank
+                   FROM simulation_pdf_reports""")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_pdf_party_election ON simulation_pdf_reports(party_code,election,deposited_at DESC,id DESC)")
     cur.execute("""
      CREATE TABLE IF NOT EXISTS simulation_opening_pdf_reports(
@@ -1884,19 +1899,13 @@ def restore_remote_owner_after_reopen(lock_data,owner_token):
   conn.commit()
  return restored
 
-def delete_repository_reports_for_stream(session_date,poll_station,stream):
- """Remove stale PDFs when a closed training stream is reopened.
- Fresh PDFs will be generated after the stream is closed again."""
+def unlock_paper_tallies_for_reopen(session_date,poll_station,stream):
+ """Allow a reopened stream to submit an updated cumulative paper tally."""
  if not DATABASE_URL:
-  return 0
+  return
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute("""
-    DELETE FROM simulation_pdf_reports
-    WHERE session_date=%s AND poll_station=%s AND stream=%s
-   """,(session_date,poll_station,stream))
-   n=cur.rowcount
    # A reopened stream may admit more paper voters. Unlock the previous paper
    # submission so the cumulative physical count can be entered again after
    # the next close.
@@ -1907,8 +1916,6 @@ def delete_repository_reports_for_stream(session_date,poll_station,stream):
     WHERE session_date=%s AND poll_station=%s AND stream=%s""",
     (session_date,poll_station,stream))
   conn.commit()
- invalidate_repository_cache()
- return n
 
 def release_global_lock(lock_data, owner_token):
  """
@@ -3654,13 +3661,11 @@ def admin_reopen_stream():
  c.execute("UPDATE stream_sessions SET closed_at=NULL WHERE id=?",(row["id"],))
  c.commit(); c.close()
 
- # PDFs generated at the earlier close are now stale because additional voters
- # may participate. Remove only this stream's repository copies; the final close
- # will generate fresh reports containing the complete totals.
+ # Keep the last published PDFs until a new close is successfully deposited.
  try:
-  delete_repository_reports_for_stream(session_date,ps,st)
+  unlock_paper_tallies_for_reopen(session_date,ps,st)
  except Exception as exc:
-  app.logger.warning("Could not remove stale repository PDFs during reopen: %s",exc)
+  app.logger.warning("Could not unlock paper tallies during reopen: %s",exc)
 
  session["stream_reopened_notice"]="ADMIN REOPEN COMPLETE: this training stream is open again. Existing votes were preserved and new eligible voters may continue."
  session.pop("post_reset_new_stream_locked",None)
@@ -4106,8 +4111,8 @@ def paper_tally():
         # Remove the invalid legacy lock and any electronic-only PDFs it
         # allowed. Corrected reports will be regenerated from combined totals.
         cur.execute("""DELETE FROM simulation_pdf_reports
-         WHERE session_date=%s AND poll_station=%s AND stream=%s""",
-         (ref["session_date"],ref["poll_station"],ref["stream"]))
+         WHERE session_date=%s AND poll_station=%s AND stream=%s AND closed_at=%s""",
+         (ref["session_date"],ref["poll_station"],ref["stream"],closed["closed_at"]))
         cur.execute("""DELETE FROM simulation_certified_stream_tallies
          WHERE session_date=%s AND poll_station=%s AND stream=%s""",
          (ref["session_date"],ref["poll_station"],ref["stream"]))
@@ -6442,9 +6447,9 @@ def repository_counts(force=False,party_code=None):
  with repository_db() as conn:
   with conn.cursor() as cur:
    if party_code=="ALL":
-    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_reports GROUP BY election")
+    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_report_versions WHERE version_rank=1 AND NOT withdrawn GROUP BY election")
    else:
-    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_reports WHERE party_code=%s GROUP BY election",(party_code,))
+    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_report_versions WHERE version_rank=1 AND NOT withdrawn AND party_code=%s GROUP BY election",(party_code,))
    value={r['election']:int(r['report_count']) for r in cur.fetchall()}
  return dict(value)
 
@@ -6489,9 +6494,10 @@ def repository_filter_sets(election,filters):
  _REPO_FILTER_CACHE[key]=(now,{k:list(v) for k,v in result.items()})
  return result
 
-def repository_category_rows(election,filters,page=1,per_page=50):
+def repository_category_rows(election,filters,page=1,per_page=50,history=False):
  init_repository_db()
- where=['election=%s']; params=[election]
+ version_condition='version_rank>1' if history else 'version_rank=1'
+ where=['election=%s',version_condition,'NOT withdrawn']; params=[election]
  party_code=requested_report_party(filters.get("party_code"))
  if party_code!="ALL":
   where.append('party_code=%s');params.append(party_code)
@@ -6503,10 +6509,10 @@ def repository_category_rows(election,filters,page=1,per_page=50):
  base=' AND '.join(where)
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_pdf_reports WHERE {base}",params)
+   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_pdf_report_versions WHERE {base}",params)
    total=int(cur.fetchone()['n'])
    cur.execute(f"""SELECT id,party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename
-    FROM simulation_pdf_reports WHERE {base}
+    FROM simulation_pdf_report_versions WHERE {base}
     ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
    rows=cur.fetchall()
  return rows,total
@@ -6623,10 +6629,10 @@ def deposit_report():
    with conn.cursor() as cur:
     cur.execute("""SELECT id, filename, format_version, closed_at FROM simulation_pdf_reports
                    WHERE party_code=%s AND session_date=%s AND election=%s AND county=%s AND constituency=%s
-                     AND ward=%s AND poll_station=%s AND stream=%s
+                     AND ward=%s AND poll_station=%s AND stream=%s AND closed_at=%s AND NOT withdrawn
                    LIMIT 1""",
                 (party_code,ref.get('session_date',today_iso()),election,ref.get('county',''),ref.get('constituency',''),
-                 ref.get('ward',''),ref.get('poll_station',''),ref.get('stream','')))
+                 ref.get('ward',''),ref.get('poll_station',''),ref.get('stream',''),row['closed_at']))
     existing=cur.fetchone()
   if existing and existing.get('format_version')==TALLY_REPORT_FORMAT_VERSION and existing.get('closed_at')==row['closed_at']:
    return jsonify({"ok":True,"filename":existing.get('filename') or filename,"already_exists":True})
@@ -6649,7 +6655,7 @@ def deposit_report():
      return jsonify(ok=False,error="The stream was reopened. Refresh the tally page after it closes again."),409
     cur.execute("""INSERT INTO simulation_pdf_reports(party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename,pdf_data,format_version)
      VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-     ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream) DO UPDATE SET election_title=EXCLUDED.election_title,closed_at=EXCLUDED.closed_at,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
+     ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream,closed_at) DO UPDATE SET withdrawn=FALSE,election_title=EXCLUDED.election_title,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
      (party_code,ref.get('session_date',today_iso()),election,title,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),ref.get('poll_station',''),ref.get('stream',''),row['closed_at'] if row else '',now,filename,psycopg.Binary(pdf),TALLY_REPORT_FORMAT_VERSION))
    conn.commit()
  except Exception:
@@ -10172,23 +10178,24 @@ def report_repository_category(election):
  if not DATABASE_URL:return Response('Repository unavailable',status=503)
  filters={k:(request.args.get(k,'') or '').strip() for k in ('county','constituency','ward','poll_station','stream')}
  filters['party_code']=requested_report_party()
+ history=request.args.get('view')=='history'
  try: page=max(1,int(request.args.get('page','1')))
  except Exception: page=1
  per_page=50
  error=''; rows=[]; total=0; pages=1; filter_sets={'counties':[],'constituencies':[],'wards':[],'stations':[],'streams':[]}
  try:
   init_repository_db()
-  rows,total=repository_category_rows(election,filters,page,per_page)
+  rows,total=repository_category_rows(election,filters,page,per_page,history=history)
   pages=max(1,(total+per_page-1)//per_page)
   if page>pages:
-   page=pages; rows,total=repository_category_rows(election,filters,page,per_page)
+   page=pages; rows,total=repository_category_rows(election,filters,page,per_page,history=history)
   filter_sets=repository_filter_sets(election,filters)
  except Exception:
   app.logger.exception('Report repository category could not be loaded: %s',election)
   error='The report database is temporarily unavailable. Please retry shortly or check the Render database connection.'
  report_tabs=[('governor','Gubernatorial'),('senator','Senatorial'),('woman_rep','Women Rep'),('mna','MNA'),('mca','MCA')]
- resp=app.make_response(render_template('report_repository_category.html',election=election,title=allowed[election]+' Reports',report_tabs=report_tabs,rows=rows,total=total,page=page,pages=pages,per_page=per_page,filters=filters,counties=filter_sets['counties'],constituencies=filter_sets['constituencies'],wards=filter_sets['wards'],stations=filter_sets['stations'],streams=filter_sets['streams'],is_admin=repository_admin_logged_in(),error=error))
- resp.headers['Cache-Control']='private, max-age=10'
+ resp=app.make_response(render_template('report_repository_category.html',election=election,history=history,title=allowed[election]+' Reports',report_tabs=report_tabs,rows=rows,total=total,page=page,pages=pages,per_page=per_page,filters=filters,counties=filter_sets['counties'],constituencies=filter_sets['constituencies'],wards=filter_sets['wards'],stations=filter_sets['stations'],streams=filter_sets['streams'],is_admin=repository_admin_logged_in(),error=error))
+ resp.headers['Cache-Control']='private, no-store'
  return resp
 
 @app.post("/report-repository/delete/<int:report_id>")
@@ -10199,9 +10206,9 @@ def repository_delete(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT id,election,filename FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT id,election,filename FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
    if not r:return Response('Report not found',status=404)
-   cur.execute('DELETE FROM simulation_pdf_reports WHERE id=%s',(report_id,))
+   cur.execute("UPDATE simulation_pdf_reports SET withdrawn=TRUE,pdf_data=decode('', 'hex') WHERE id=%s",(report_id,))
   conn.commit()
  invalidate_repository_cache()
  election=(r.get('election') or '').strip()
@@ -10217,7 +10224,7 @@ def repository_pdf(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
  if not r:return Response('Report not found',status=404)
  data=bytes(r['pdf_data'])
  resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'inline; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, max-age=3600'})
@@ -10231,7 +10238,7 @@ def repository_download(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
  if not r:return Response('Report not found',status=404)
  data=bytes(r['pdf_data'])
  resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'attachment; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, max-age=3600'})
@@ -10248,7 +10255,7 @@ def repository_email(report_id):
  with repository_db() as conn:
   with conn.cursor() as cur:
    cur.execute("""SELECT filename,pdf_data,party_code,election,election_title,county,constituency,ward,poll_station,stream
-                  FROM simulation_pdf_reports WHERE id=%s""",(report_id,))
+                  FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn""",(report_id,))
    row=cur.fetchone()
  if not row:return jsonify({"ok":False,"error":"Report not found."}),404
  area=" / ".join(str(row.get(key) or "") for key in ("county","constituency","ward","poll_station","stream"))
@@ -10529,7 +10536,8 @@ def email_tally():
      cur.execute("""SELECT filename,pdf_data FROM simulation_pdf_reports
                     WHERE party_code=%s AND format_version=%s AND session_date=%s AND election=%s
                       AND county=%s AND constituency=%s AND ward=%s AND poll_station=%s AND stream=%s
-                    ORDER BY deposited_at DESC,id DESC LIMIT 1""",
+                      AND NOT withdrawn
+                    ORDER BY NULLIF(closed_at,'')::timestamptz DESC NULLS LAST,id DESC LIMIT 1""",
                  (active_report_party_code(),TALLY_REPORT_FORMAT_VERSION,ref.get('session_date',today_iso()),
                   election,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),station,stream))
      stored=cur.fetchone()
