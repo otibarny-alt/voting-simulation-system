@@ -998,6 +998,25 @@ def current_catalog_or_empty(geo):
   return {k:[] for k,_,_ in ELECTIONS}
 
 
+_DASHBOARD_CATALOG_WARMUP = threading.Lock()
+
+
+def warm_dashboard_candidate_catalogs(geographies,party_code):
+ if not geographies or not _DASHBOARD_CATALOG_WARMUP.acquire(blocking=False):
+  return
+ def worker():
+  try:
+   for geo in geographies:
+    try:
+     candidate_portal_catalog(geo,party_code)
+    except Exception:
+     app.logger.debug("Dashboard candidate catalogue refresh failed",exc_info=True)
+     break
+  finally:
+   _DASHBOARD_CATALOG_WARMUP.release()
+ threading.Thread(target=worker,name="dashboard-candidate-warmup",daemon=True).start()
+
+
 def dashboard_candidate_catalog(election,candidate_totals,event_names=None,event_geo=None):
  """Merge every registered candidate with anonymous vote-event fallbacks.
 
@@ -1033,10 +1052,15 @@ def dashboard_candidate_catalog(election,candidate_totals,event_names=None,event
  if not scope_fields:
   catalogue_geographies=[{}]
 
- catalogue_errors=[]
- for geo in catalogue_geographies:
-  try:
-   catalog=candidate_portal_catalog(geo)
+ if CANDIDATE_PORTAL_BASE_URL:
+  party_code=active_report_party_code()
+  to_refresh=[]
+  for geo in catalogue_geographies:
+   key=(party_code,)+tuple(norm_key(geo.get(field,"")) for field in ("county","constituency","ward"))
+   cached=_CANDIDATE_CATALOG_CACHE.get(key)
+   if not cached or time.monotonic()-cached[0]>=_CANDIDATE_CATALOG_CACHE_SECONDS:
+    to_refresh.append(geo)
+   catalog=cached[1] if cached else {}
    for cand in catalog.get(election,[]):
     cid=str(cand.get("candidate_id","") or "").strip()
     if not cid:
@@ -1051,10 +1075,7 @@ def dashboard_candidate_catalog(election,candidate_totals,event_names=None,event
      "photo_url":cand.get("photo_url") or existing.get("photo_url"),
      "votes":int(candidate_totals.get(cid,0) or 0)
     }
-  except Exception as exc:
-   catalogue_errors.append(str(exc))
- if catalogue_errors and not candidates_by_id:
-  app.logger.warning("Candidate catalogue unavailable for %s dashboard: %s",election,"; ".join(catalogue_errors))
+  warm_dashboard_candidate_catalogs(to_refresh,party_code)
 
  for cid in set(event_names) | set(candidate_totals):
   if not cid or cid=="__SKIP__":
@@ -1438,6 +1459,7 @@ def init_terminal_lock_db():
     cur.execute("ALTER TABLE simulation_terminal_locks ADD COLUMN IF NOT EXISTS closed_at TEXT")
     cur.execute("ALTER TABLE simulation_terminal_locks ADD COLUMN IF NOT EXISTS poll_station_code TEXT")
     cur.execute("ALTER TABLE simulation_terminal_locks ADD COLUMN IF NOT EXISTS voting_method TEXT")
+    cur.execute("ALTER TABLE simulation_terminal_locks ADD COLUMN IF NOT EXISTS cumulative_certified_close TEXT")
    conn.commit()
   _TERMINAL_LOCK_DB_READY=True
 
@@ -3269,6 +3291,11 @@ def store_electronic_certification(cur,ref):
     ON CONFLICT(session_date,election,county,constituency,ward,poll_station,stream,candidate_id)
     DO UPDATE SET votes=EXCLUDED.votes,candidate_name=EXCLUDED.candidate_name,certified_at=EXCLUDED.certified_at""",
     (*key,row["election"],row["candidate_id"],row["candidate_name"],row["votes"]))
+ cur.execute("""UPDATE simulation_terminal_locks
+                SET voting_method='electronic',cumulative_certified_close=closed_at
+                WHERE session_date=%s AND poll_station=%s AND stream=%s AND closed_at IS NOT NULL""",
+             (ref["session_date"],ref["poll_station"],ref["stream"]))
+
 
 
 def central_stream_tally_rows(ref):
@@ -4675,7 +4702,7 @@ def _certified_dashboard_snapshot(election):
  if not DATABASE_URL:
   return None
  aliases=dashboard_election_aliases(election)
- init_repository_db()
+ init_terminal_lock_db();init_repository_db()
  try:
   with repository_db() as conn:
    with conn.cursor() as cur:
@@ -4696,11 +4723,17 @@ def _certified_dashboard_snapshot(election):
                     ORDER BY LOWER(TRIM(county)),LOWER(TRIM(constituency)),
                       LOWER(TRIM(ward)),LOWER(TRIM(poll_station)),LOWER(TRIM(stream)),
                       certified_at DESC,session_date DESC
+                   ), stream_methods AS (
+                    SELECT s.*,COALESCE(l.voting_method='electronic' AND l.closed_at IS NOT NULL
+                      AND l.cumulative_certified_close=l.closed_at,FALSE) AS cumulative_electronic
+                    FROM latest_streams s LEFT JOIN simulation_terminal_locks l
+                      USING(session_date,poll_station,stream)
                    ), certified_votes AS (
                     SELECT t.session_date,s.election,t.county,t.constituency,t.ward,t.poll_station,t.stream,
-                           t.candidate_id,MAX(t.candidate_name) AS candidate_name,SUM(t.votes) AS n
+                           t.candidate_id,MAX(t.candidate_name) AS candidate_name,SUM(t.votes) AS n,
+                           BOOL_OR(s.cumulative_electronic) AS cumulative_electronic
                     FROM simulation_certified_stream_tallies t
-                    JOIN latest_streams s
+                    JOIN stream_methods s
                       ON t.session_date=s.session_date AND t.election=s.election
                      AND t.county=s.county AND t.constituency=s.constituency AND t.ward=s.ward
                      AND t.poll_station=s.poll_station AND t.stream=s.stream
@@ -4710,25 +4743,27 @@ def _certified_dashboard_snapshot(election):
                     SELECT s.session_date,e.county,e.constituency,e.ward,e.poll_station,e.stream,e.candidate_id,
                            COUNT(*) AS electronic_votes,0 AS paper_votes
                     FROM simulation_dashboard_vote_events e
-                    JOIN latest_streams s ON e.session_date<=s.session_date AND e.county=s.county
+                    JOIN stream_methods s ON e.session_date<=s.session_date AND e.county=s.county
                       AND e.constituency=s.constituency AND e.ward=s.ward AND e.poll_station=s.poll_station AND e.stream=s.stream
-                    WHERE LOWER(e.election)=ANY(%s)
+                    WHERE NOT s.cumulative_electronic AND LOWER(e.election)=ANY(%s)
                     GROUP BY s.session_date,e.county,e.constituency,e.ward,e.poll_station,e.stream,e.candidate_id
                     UNION ALL
                     SELECT p.session_date,p.county,p.constituency,p.ward,p.poll_station,p.stream,p.candidate_id,
                            0 AS electronic_votes,SUM(p.paper_votes) AS paper_votes
                     FROM simulation_paper_vote_tallies p
-                    JOIN latest_streams s USING (session_date,county,constituency,ward,poll_station,stream)
-                    WHERE LOWER(p.election)=ANY(%s)
+                    JOIN stream_methods s USING (session_date,county,constituency,ward,poll_station,stream)
+                    WHERE NOT s.cumulative_electronic AND LOWER(p.election)=ANY(%s)
                     GROUP BY p.session_date,p.county,p.constituency,p.ward,p.poll_station,p.stream,p.candidate_id
                    ), method_totals AS (
                     SELECT session_date,county,constituency,ward,poll_station,stream,candidate_id,
                            SUM(electronic_votes) AS electronic_votes,SUM(paper_votes) AS paper_votes
                     FROM source_votes GROUP BY session_date,county,constituency,ward,poll_station,stream,candidate_id
                    )
-                   SELECT t.*,CASE WHEN t.n=COALESCE(m.electronic_votes+m.paper_votes,0)
+                   SELECT t.*,CASE WHEN t.cumulative_electronic THEN t.n
+                                   WHEN t.n=COALESCE(m.electronic_votes+m.paper_votes,0)
                                    THEN COALESCE(m.electronic_votes,0) END AS electronic_votes,
-                              CASE WHEN t.n=COALESCE(m.electronic_votes+m.paper_votes,0)
+                              CASE WHEN t.cumulative_electronic THEN 0
+                                   WHEN t.n=COALESCE(m.electronic_votes+m.paper_votes,0)
                                    THEN COALESCE(m.paper_votes,0) END AS paper_votes
                    FROM certified_votes t LEFT JOIN method_totals m
                      USING (session_date,county,constituency,ward,poll_station,stream,candidate_id)""",
@@ -4896,10 +4931,26 @@ def dashboard_api_authorized():
  supplied=request.headers.get("X-Dashboard-Key","")
  return bool(DASHBOARD_API_KEY and supplied and hmac.compare_digest(supplied,DASHBOARD_API_KEY))
 
+_DASHBOARD_REGISTER_READ_AT = 0.0
+_DASHBOARD_REGISTER_READ_LOCK = threading.Lock()
+
+def refresh_dashboard_register_cache():
+ global _DASHBOARD_REGISTER_READ_AT
+ if time.monotonic()-_DASHBOARD_REGISTER_READ_AT < 15 or not _DASHBOARD_REGISTER_READ_LOCK.acquire(blocking=False):
+  return
+ _DASHBOARD_REGISTER_READ_AT=time.monotonic()
+
+ def refresh():
+  try:
+   load_registered_tally_cache()
+  finally:
+   _DASHBOARD_REGISTER_READ_LOCK.release()
+ threading.Thread(target=refresh,name="dashboard-register-refresh",daemon=True).start()
+
+
 def dashboard_registered_metadata():
- # Reload the small durable aggregate on every dashboard snapshot so all
- # Gunicorn workers see membership additions/edits committed by another worker.
- load_registered_tally_cache()
+ # Read the durable aggregate off the request path, including on cache hits.
+ refresh_dashboard_register_cache()
  # Cold Render workers begin loading the two registers immediately. Dashboard
  # requests use the last good tally while that refresh runs.
  if not _REGISTERED_TOTAL_CACHE.get("breakdown"):
@@ -5919,14 +5970,17 @@ def tallies():
   lock["voting_method"]="electronic"
   try:
    with central_control_db() as conn, conn.cursor() as cur:
-    cur.execute("""SELECT closed_at FROM simulation_terminal_locks
+    cur.execute("""SELECT closed_at,cumulative_certified_close FROM simulation_terminal_locks
                    WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",
                 (lock["session_date"],lock["poll_station"],lock["stream"]))
     latest=cur.fetchone()
     if not latest or latest["closed_at"]!=row["closed_at"]:
      return redirect(url_for("stream_control"))
-    store_electronic_certification(cur,lock)
-   invalidate_registered_dashboard_payloads()
+    repaired=latest["cumulative_certified_close"]!=latest["closed_at"]
+    if repaired:
+     store_electronic_certification(cur,lock)
+   if repaired:
+    invalidate_registered_dashboard_payloads()
   except Exception:
    app.logger.exception("Could not refresh electronic stream certification")
    return Response("The central electronic totals could not be confirmed. Refresh to retry.",status=503)
@@ -10614,11 +10668,39 @@ def close_due_electronic_streams():
  return count
 
 
+def repair_closed_electronic_results():
+ """Reconcile missed or pre-upgrade closings using the existing ballot ledger."""
+ init_terminal_lock_db();init_dashboard_db();init_repository_db();init_universal_reset_db()
+ with central_control_db() as conn, conn.cursor() as cur:
+  guard_reset_writes(conn)
+  cur.execute("""SELECT l.session_date,l.county,l.constituency,l.ward,l.poll_station,l.stream
+   FROM simulation_terminal_locks l
+   WHERE l.closed_at IS NOT NULL AND l.cumulative_certified_close IS DISTINCT FROM l.closed_at
+    AND NOT EXISTS (SELECT 1 FROM simulation_terminal_locks newer
+       WHERE newer.poll_station=l.poll_station AND newer.stream=l.stream
+         AND newer.county IS NOT DISTINCT FROM l.county AND newer.constituency IS NOT DISTINCT FROM l.constituency
+         AND newer.ward IS NOT DISTINCT FROM l.ward AND newer.session_date>l.session_date AND newer.closed_at IS NOT NULL)
+    AND (l.voting_method='electronic' OR (l.voting_method IS NULL
+       AND EXISTS (SELECT 1 FROM simulation_dashboard_vote_events e
+          WHERE e.session_date=l.session_date AND e.poll_station=l.poll_station AND e.stream=l.stream)
+       AND NOT EXISTS (SELECT 1 FROM simulation_paper_tally_submissions p
+          WHERE p.session_date=l.session_date AND p.poll_station=l.poll_station AND p.stream=l.stream)))
+   ORDER BY l.session_date DESC,l.poll_station,l.stream
+   LIMIT 10 FOR UPDATE OF l SKIP LOCKED""")
+  refs=cur.fetchall()
+  for ref in refs:
+   store_electronic_certification(cur,ref)
+ if refs:
+  invalidate_registered_dashboard_payloads()
+ return len(refs)
+
+
 def run_electronic_stream_closer():
  while True:
   try:
    while close_due_electronic_streams()==100:
     pass
+   repair_closed_electronic_results()
   except UniversalResetInProgress:
    pass
   except Exception:
