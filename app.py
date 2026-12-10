@@ -809,13 +809,7 @@ if DATABASE_URL:
    },
    open=True
   )
-  # Build the minimum pool connections during worker startup so the first
-  # repository request does not pay the Render PostgreSQL/TLS connection cost.
-  if _pool_min:
-   try:
-    PG_POOL.wait(timeout=_pool_timeout)
-   except Exception as exc:
-    app.logger.warning("PostgreSQL pool warm-up did not complete: %s", exc)
+  # ConnectionPool opens its minimum connections in the background.
  except Exception as exc:
   app.logger.warning("Could not start PostgreSQL connection pool: %s", exc)
   PG_POOL = None
@@ -2257,7 +2251,7 @@ def invalidate_registered_dashboard_payloads():
   cache=globals().get(name)
   if isinstance(cache,dict):cache["payload"]=None;cache["at"]=0.0
 
-def refresh_registered_tallies_background():
+def refresh_registered_tallies_background(load_saved=False):
  """Warm combined DB + Kobo dashboard totals without blocking result pages."""
  global _REGISTERED_TOTAL_REFRESH_RUNNING
  with _REGISTERED_TOTAL_REFRESH_LOCK:
@@ -2266,7 +2260,10 @@ def refresh_registered_tallies_background():
  def worker():
   global _REGISTERED_TOTAL_REFRESH_RUNNING
   try:
-   with app.app_context():membership_registered_breakdown()
+   with app.app_context():
+    if load_saved:
+     load_registered_tally_cache()
+    membership_registered_breakdown()
    # Do not leave an early cold-start payload containing zero registered
    # voters in the per-election caches after the background tally is ready.
    invalidate_registered_dashboard_payloads()
@@ -9554,7 +9551,8 @@ def legacy_admin_id_serial_lookup():
 def id_serial_lookup():
  """Station-bound National-ID lookup with no access path into administration."""
  device_token=str(request.cookies.get(SERIAL_LOOKUP_DEVICE_COOKIE) or "").strip()
- if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}",device_token):
+ existing_device=bool(re.fullmatch(r"[A-Za-z0-9_-]{32,128}",device_token))
+ if not existing_device:
   device_token=secrets.token_urlsafe(32)
  token=session.get("serial_lookup_csrf")
  if not token:
@@ -9565,7 +9563,7 @@ def id_serial_lookup():
   session.pop("serial_lookup_terminal",None)
   return redirect(url_for("id_serial_lookup"))
  lookup_terminal=session.get("serial_lookup_terminal") or None
- if not lookup_terminal:
+ if not lookup_terminal and existing_device:
   lookup_terminal=recover_serial_lookup_device(device_token)
   if lookup_terminal:
    session["serial_lookup_terminal"]=lookup_terminal
@@ -10722,11 +10720,15 @@ def repair_closed_electronic_results():
 
 
 def run_electronic_stream_closer():
+ time.sleep(5)
+ next_repair=0.0
  while True:
   try:
    while close_due_electronic_streams()==100:
     pass
-   repair_closed_electronic_results()
+   if time.monotonic()>=next_repair:
+    next_repair=time.monotonic()+60
+    repair_closed_electronic_results()
   except UniversalResetInProgress:
    pass
   except Exception:
@@ -10740,8 +10742,7 @@ if DATABASE_URL:
 
 # Begin warming database + Kobo voter tallies as soon as each Render worker is
 # ready. This work no longer sits on the critical path of a dashboard request.
-load_registered_tally_cache()
-refresh_registered_tallies_background()
+refresh_registered_tallies_background(load_saved=True)
 
 from terminal_licensing import register_terminal_licensing
 register_terminal_licensing(app, central_control_db, terminal_assignment_rows, repository_admin_logged_in, {
