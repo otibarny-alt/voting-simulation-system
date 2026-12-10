@@ -4745,7 +4745,7 @@ def _certified_dashboard_snapshot(election):
                     FROM stream_versions
                     ORDER BY LOWER(TRIM(county)),LOWER(TRIM(constituency)),
                       LOWER(TRIM(ward)),LOWER(TRIM(poll_station)),LOWER(TRIM(stream)),
-                      certified_at DESC,session_date DESC
+                      session_date DESC,certified_at DESC
                    ), stream_methods AS (
                     SELECT s.*,COALESCE(l.voting_method='electronic' AND l.closed_at IS NOT NULL
                       AND l.cumulative_certified_close=l.closed_at || '|v2',FALSE) AS cumulative_electronic
@@ -4811,7 +4811,7 @@ def _certified_dashboard_snapshot(election):
                    FROM stream_versions
                    ORDER BY LOWER(TRIM(county)),LOWER(TRIM(constituency)),
                      LOWER(TRIM(ward)),LOWER(TRIM(poll_station)),LOWER(TRIM(stream)),
-                     certified_at DESC,session_date DESC""",(list(aliases),))
+                     session_date DESC,certified_at DESC""",(list(aliases),))
     certified_streams=list(cur.fetchall())
     cur.execute("""SELECT DISTINCT ON (
                      LOWER(TRIM(county)),LOWER(TRIM(constituency)),
