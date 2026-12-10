@@ -425,11 +425,13 @@ def active_party_brand(force=False):
   code="ODM"
   if DATABASE_URL:
    try:
-    init_party_branding_db()
-    with psycopg.connect(pg_url(),row_factory=dict_row,connect_timeout=5,
-                         options="-c statement_timeout=8000") as conn:
-     row=conn.execute("SELECT party_code FROM app_party_branding WHERE singleton=TRUE").fetchone()
-     if row:code=str(row.get("party_code") or "ODM").upper()
+    with psycopg.connect(pg_url(),row_factory=dict_row,connect_timeout=3,
+                         options="-c statement_timeout=2000") as conn:
+     # A fresh database defaults to ODM until the branding admin creates the table.
+     exists=conn.execute("SELECT to_regclass('app_party_branding') IS NOT NULL AS ready").fetchone()
+     if exists["ready"]:
+      row=conn.execute("SELECT party_code FROM app_party_branding WHERE singleton=TRUE").fetchone()
+      if row:code=str(row.get("party_code") or "ODM").upper()
    except Exception:
     app.logger.exception("Unable to load shared party branding; using last known setting")
     code=str((_PARTY_BRAND_CACHE.get("value") or {}).get("code") or "ODM")
@@ -1279,15 +1281,31 @@ def serial_lookup_voted_message(national_id,voted):
          ". Its serial number cannot be displayed again.")
 
 def init_repository_db():
- """Initialize only the table used by the PDF repository."""
+ """Apply repository migrations only when the deployed schema needs them."""
  global _REPOSITORY_DB_READY
  if not DATABASE_URL or _REPOSITORY_DB_READY:
   return
- with _REPOSITORY_DB_INIT_LOCK:
+ if not _REPOSITORY_DB_INIT_LOCK.acquire(timeout=2):
+  raise TimeoutError("Report repository schema update is in progress.")
+ try:
   if _REPOSITORY_DB_READY:
    return
   with repository_db() as conn:
    with conn.cursor() as cur:
+    cur.execute("""SELECT to_regclass('simulation_pdf_report_versions') IS NOT NULL
+                       AND to_regclass('simulation_opening_pdf_report_versions') IS NOT NULL
+                       AND to_regclass('uq_sim_pdf_party_stream_close') IS NOT NULL
+                       AND to_regclass('uq_sim_opening_pdf_stream_opening') IS NOT NULL
+                       AND to_regclass('simulation_certified_stream_tallies') IS NOT NULL
+                       AND to_regclass('simulation_paper_vote_tallies') IS NOT NULL
+                       AND to_regclass('simulation_paper_tally_submissions') IS NOT NULL AS ready""")
+    if cur.fetchone()["ready"]:
+     _REPOSITORY_DB_READY=True
+     return
+    cur.execute("SELECT pg_try_advisory_xact_lock(8296726104518237) AS acquired")
+    if not cur.fetchone()["acquired"]:
+     raise TimeoutError("Report repository schema update is in progress.")
+    cur.execute("SET LOCAL lock_timeout = '1500ms'")
     cur.execute("""
      CREATE TABLE IF NOT EXISTS simulation_pdf_reports(
        id BIGSERIAL PRIMARY KEY,
@@ -1390,6 +1408,8 @@ def init_repository_db():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_paper_tallies_dashboard ON simulation_paper_vote_tallies(session_date,election,county,constituency,ward,poll_station,stream)")
    conn.commit()
   _REPOSITORY_DB_READY=True
+ finally:
+  _REPOSITORY_DB_INIT_LOCK.release()
 
 def init_dashboard_db():
  """Initialize only the two lightweight tables used by live result feeds.
