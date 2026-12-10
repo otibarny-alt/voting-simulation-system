@@ -32,7 +32,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from PIL import Image as PILImage
 from pypdf import PdfReader, PdfWriter
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import master_register as master_register
 import import_master_register as master_register_import
 
@@ -2335,7 +2335,7 @@ def refresh_registered_tallies_background(load_saved=False):
 def authoritative_registered_total():
  """Return unique active database voters plus Kobo-only members."""
  if not _REGISTERED_TOTAL_CACHE.get("breakdown"):
-  refresh_registered_tallies_background()
+  refresh_registered_tallies_background(load_saved=True)
  return int(_REGISTERED_TOTAL_CACHE.get("value") or 0)
 
 def to_int(v):
@@ -5034,7 +5034,7 @@ def dashboard_registered_metadata():
  # Cold Render workers begin loading the two registers immediately. Dashboard
  # requests use the last good tally while that refresh runs.
  if not _REGISTERED_TOTAL_CACHE.get("breakdown"):
-  refresh_registered_tallies_background()
+  refresh_registered_tallies_background(load_saved=True)
  return {
   "registered_voters_source":"postgresql_master_register_plus_kobo_membership_csv" if master_register.configured() else "kobo_membership_registration_csv",
   "registered_voter_breakdown":list(_REGISTERED_TOTAL_CACHE.get("breakdown") or []),
@@ -8881,34 +8881,42 @@ def admin_data_files():
   "filename":MEMBERSHIP_CSV_FILENAME,"size":0,
   "modified":"Live details are checked only when an action is requested", "remote":True,
  })
- closed_streams=[]
- closed_streams_error=""
- try:
-  # This is a display-only query. Do not run con() schema maintenance or wait
-  # 30 seconds behind an active vote/report transaction while loading admin.
-  c=sqlite3.connect(DB,timeout=1)
-  c.row_factory=sqlite3.Row
-  c.execute("PRAGMA busy_timeout=1000")
-  try:
-   closed_streams=c.execute("""SELECT session_date,county,constituency,ward,
-                                      poll_station,stream,closed_at
-                               FROM stream_sessions
-                               WHERE closed_at IS NOT NULL
-                               ORDER BY closed_at DESC,poll_station,stream""").fetchall()
-  finally:
-   c.close()
- except Exception as exc:
-  app.logger.exception("Admin closed-stream list could not be loaded")
-  closed_streams_error="Closed voting streams could not be loaded: "+str(exc)
  return render_template(
  "admin_data_files.html",files=files,csrf_token=token,
   message=session.pop("data_files_message",None),error=session.pop("data_files_error",None),
   persistent=bool(DATA_UPLOAD_DIR),voter_verification_base_url=VOTER_VERIFICATION_BASE_URL,
   candidate_portal_base_url=CANDIDATE_PORTAL_BASE_URL,
-  closed_streams=closed_streams,closed_streams_error=closed_streams_error,
   master_register_configured=master_register.configured(),master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
   phone_backfill_state=dict(_PHONE_BACKFILL_STATE)
  )
+
+
+@app.get("/admin/data-files/closed-streams")
+def admin_data_files_closed_streams():
+ if not repository_admin_logged_in():
+  return Response("Administrator login required.",status=401)
+ rows=[]
+ columns="session_date,county,constituency,ward,poll_station,stream,closed_at"
+ try:
+  if DATABASE_URL:
+   # Central locks survive Render redeploys. A read here must never run DDL.
+   with central_control_db() as conn,conn.cursor() as cur:
+    cur.execute("SET LOCAL statement_timeout = '2s'")
+    cur.execute(f"""SELECT {columns} FROM simulation_terminal_locks
+                    WHERE closed_at IS NOT NULL AND closed_at<>'' 
+                    ORDER BY closed_at DESC,poll_station,stream""")
+    rows=cur.fetchall()
+  elif os.path.isfile(DB):
+   with closing(sqlite3.connect(DB,timeout=1)) as conn:
+    conn.row_factory=sqlite3.Row
+    table=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stream_sessions'").fetchone()
+    if table:
+     rows=conn.execute(f"""SELECT {columns} FROM stream_sessions WHERE closed_at IS NOT NULL
+                           ORDER BY closed_at DESC,poll_station,stream""").fetchall()
+ except Exception:
+  app.logger.exception("Admin closed-stream list could not be loaded")
+  return Response("Closed streams are temporarily unavailable.",status=503)
+ return render_template("admin_closed_streams.html",closed_streams=rows),200,{"Cache-Control":"no-store"}
 
 
 @app.get("/admin/data-files/master-batches")
@@ -10983,11 +10991,6 @@ if DATABASE_URL and not _ARCHIVE_PHOTO_WORKER:
  threading.Thread(target=refresh_presentation_brand,name="presentation-brand-refresh",daemon=True).start()
  threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
 
-
-# Begin warming database + Kobo voter tallies as soon as each Render worker is
-# ready. This work no longer sits on the critical path of a dashboard request.
-if not _ARCHIVE_PHOTO_WORKER:
- refresh_registered_tallies_background(load_saved=True)
 
 from terminal_licensing import register_terminal_licensing
 register_terminal_licensing(app, central_control_db, terminal_assignment_rows, repository_admin_logged_in, {

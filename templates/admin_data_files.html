@@ -133,34 +133,21 @@
  <section class="data-panel" id="closed-stream-administration">
   <h2>Closed Voting Stream Administration</h2>
   <p>Reopen a formally closed training stream. Existing votes are preserved, previously generated PDFs are retired, and closing the stream again generates updated reports.</p>
-  {% if closed_streams_error %}<div class="data-message data-error">{{ closed_streams_error }}</div>{% endif %}
-  {% if closed_streams %}
-  <div style="overflow-x:auto">
-   <table class="closed-stream-table">
-    <thead><tr><th>Date</th><th>Polling Station</th><th>Stream</th><th>Closed</th><th>Action</th></tr></thead>
-    <tbody>
-    {% for item in closed_streams %}
-     <tr>
-      <td>{{ item['session_date'] }}</td>
-      <td>{{ item['poll_station']|replace('_',' ')|title }}</td>
-      <td>{{ item['stream']|replace('_',' ')|title }}</td>
-      <td>{{ item['closed_at'] }}</td>
-      <td>
-       <form method="post" action="{{ url_for('admin_reopen_stream') }}" onsubmit="return confirm('ADMIN OVERRIDE: Reopen this closed training stream? Existing votes will be preserved.');">
-        <input type="hidden" name="poll_station" value="{{ item['poll_station'] }}">
-        <input type="hidden" name="stream" value="{{ item['stream'] }}">
-        <input type="hidden" name="session_date" value="{{ item['session_date'] }}">
-        <button type="submit" class="reopen-stream-btn">Reopen Stream</button>
-       </form>
-      </td>
-     </tr>
-    {% endfor %}
-    </tbody>
-   </table>
-  </div>
-  {% elif not closed_streams_error %}
-  <div class="closed-stream-empty">There are currently no formally closed streams available for reopening.</div>
-  {% endif %}
+  <div id="closed-stream-list" role="status">Loading closed voting streams…</div>
+  <script>
+   (async () => {
+    const panel=document.getElementById("closed-stream-list");
+    try {
+     const response=await fetch({{ url_for('admin_data_files_closed_streams')|tojson }}, {
+      cache:"no-store",signal:AbortSignal.timeout(6500)
+     });
+     if (!response.ok) throw new Error();
+     panel.innerHTML=await response.text();
+    } catch {
+     panel.textContent="Closed streams are temporarily unavailable. Reload this page to retry.";
+    }
+   })();
+  </script>
  </section>
  <section class="data-panel">
   <h2>Voter Verification Administration</h2>

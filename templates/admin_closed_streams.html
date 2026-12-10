@@ -1,0 +1,27 @@
+  {% if closed_streams %}
+  <div style="overflow-x:auto">
+   <table class="closed-stream-table">
+    <thead><tr><th>Date</th><th>Polling Station</th><th>Stream</th><th>Closed</th><th>Action</th></tr></thead>
+    <tbody>
+    {% for item in closed_streams %}
+     <tr>
+      <td>{{ item['session_date'] }}</td>
+      <td>{{ item['poll_station']|replace('_',' ')|title }}</td>
+      <td>{{ item['stream']|replace('_',' ')|title }}</td>
+      <td>{{ item['closed_at'] }}</td>
+      <td>
+       <form method="post" action="{{ url_for('admin_reopen_stream') }}" onsubmit="return confirm('ADMIN OVERRIDE: Reopen this closed training stream? Existing votes will be preserved.');">
+        <input type="hidden" name="poll_station" value="{{ item['poll_station'] }}">
+        <input type="hidden" name="stream" value="{{ item['stream'] }}">
+        <input type="hidden" name="session_date" value="{{ item['session_date'] }}">
+        <button type="submit" class="reopen-stream-btn">Reopen Stream</button>
+       </form>
+      </td>
+     </tr>
+    {% endfor %}
+    </tbody>
+   </table>
+  </div>
+  {% else %}
+  <div class="closed-stream-empty">There are currently no formally closed streams available for reopening.</div>
+  {% endif %}
