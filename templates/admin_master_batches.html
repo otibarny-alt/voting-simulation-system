@@ -1,0 +1,10 @@
+  {% if master_batches %}
+  <div style="overflow-x:auto"><table class="master-table">
+   <thead><tr><th>Started</th><th>File</th><th>Status</th><th>Staged</th><th>Valid</th><th>Rejected</th><th>Active rows</th><th>Action</th></tr></thead>
+   <tbody>{% for batch in master_batches %}<tr>
+    <td>{{ batch.started_at }}</td><td>{{ batch.filename }}</td><td><span class="status-pill status-{{ batch.status }}">{{ batch.status }}</span></td>
+    <td>{{ "{:,}".format(batch.staged_rows or 0) }}</td><td>{{ "{:,}".format(batch.valid_rows or 0) }}</td><td>{{ "{:,}".format(batch.rejected_rows or 0) }}</td><td>{{ "{:,}".format(batch.promoted_rows or 0) }}</td>
+    <td>{% if batch.status == 'STAGED' and (batch.rejected_rows or 0) == 0 %}<form method="post" action="{{ url_for('admin_master_register_promote',batch_id=batch.batch_id) }}" onsubmit="return confirm('Activate this validated batch as the master voters register? For a replacement import, records absent from this batch will become inactive.');"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="master-action" type="submit">Activate Register</button></form>{% elif batch.status == 'STAGED' %}<b>Correct rejected rows</b>{% else %}—{% endif %}</td>
+   </tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<div class="closed-stream-empty" style="margin-top:16px">No master-register import batches have been created yet.</div>{% endif %}

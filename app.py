@@ -8891,23 +8891,28 @@ def admin_data_files():
  except Exception as exc:
   app.logger.exception("Admin closed-stream list could not be loaded")
   closed_streams_error="Closed voting streams could not be loaded: "+str(exc)
- master_batches=[]
- master_register_error=""
- if master_register.configured():
-  try:master_batches=master_register_batches()
-  except Exception as exc:
-   app.logger.exception("Master register status could not be loaded")
-   master_register_error=str(exc)
  return render_template(
  "admin_data_files.html",files=files,csrf_token=token,
   message=session.pop("data_files_message",None),error=session.pop("data_files_error",None),
   persistent=bool(DATA_UPLOAD_DIR),voter_verification_base_url=VOTER_VERIFICATION_BASE_URL,
   candidate_portal_base_url=CANDIDATE_PORTAL_BASE_URL,
   closed_streams=closed_streams,closed_streams_error=closed_streams_error,
-  master_register_configured=master_register.configured(),master_batches=master_batches,
-  master_register_error=master_register_error,master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
+  master_register_configured=master_register.configured(),master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
   phone_backfill_state=dict(_PHONE_BACKFILL_STATE)
  )
+
+
+@app.get("/admin/data-files/master-batches")
+def admin_data_files_master_batches():
+ if not repository_admin_logged_in():
+  return Response("Administrator login required.",status=401)
+ try:
+  batches=master_register_batches()
+ except Exception:
+  app.logger.exception("Master register status could not be loaded")
+  return Response("Master register status is temporarily unavailable.",status=503)
+ return render_template("admin_master_batches.html",master_batches=batches,
+                        csrf_token=session.get("data_files_csrf","")),200,{"Cache-Control":"no-store"}
 
 
 @app.route("/membership",methods=["GET","POST"])

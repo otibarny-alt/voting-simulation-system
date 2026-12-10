@@ -20,8 +20,8 @@
   <section class="body">
    <span class="status">Temporary connection interruption</span>
    <h1>The voting system is reconnecting</h1>
-   <p>Your terminal has not been logged out. Please keep this page open while the secure connection is restored.</p>
-   <p class="note">Automatic retry in <span id="countdown">15</span> seconds · Network: <strong id="network">checking</strong></p>
+   <p>The Voting System did not respond in time. Use Retry Now to reconnect.</p>
+   <p class="note">Network: <strong id="network">checking</strong></p>
    <div class="actions">
     <button class="button retry" type="button" onclick="location.reload()">Retry Now</button>
     <a class="button home" href="/main-navigation-dashboard">Main Dashboard</a>
@@ -29,11 +29,11 @@
   </section>
  </main>
  <script>
-  let remaining=15+Math.floor(Math.random()*10);const counter=document.getElementById("countdown"),network=document.getElementById("network");
-  counter.textContent=remaining;
+  const network=document.getElementById("network");
   function showNetwork(){const connected=navigator.onLine;network.textContent=connected?"connected":"offline";network.className=connected?"online":"offline"}
-  showNetwork();addEventListener("online",()=>{showNetwork();setTimeout(()=>location.reload(),800)});addEventListener("offline",showNetwork);
-  setInterval(()=>{remaining-=1;counter.textContent=Math.max(remaining,0);if(remaining<=0)location.reload()},1000);
+  showNetwork();
+  addEventListener("online",showNetwork);
+  addEventListener("offline",showNetwork);
  </script>
 </body>
 </html>
