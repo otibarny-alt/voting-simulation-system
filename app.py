@@ -10259,77 +10259,111 @@ def repository_delete(report_id):
   return redirect(url_for('report_repository_category',election=election))
  return redirect(url_for('report_repository'))
 
-_HISTORY_COVER_VERSION = "history-cover-v1"
+_HISTORY_PHOTO_VERSION = "history-inline-photos-v2"
 _HISTORY_CANDIDATE_ID = re.compile(r"(?<![A-Z0-9-])(?:[A-Z0-9]+-)?CAND-\d+(?![A-Z0-9-])", re.I)
+_HISTORY_COVER_TEXT = "The archived tally and certification pages follow this cover."
 
-def add_history_report_cover(report):
- """Add branding and verified candidate photos while retaining the archived tally pages."""
- original=PdfReader(BytesIO(report["pdf_data"]))
- candidate_ids={}
- for page in original.pages:
-  for match in _HISTORY_CANDIDATE_ID.finditer(page.extract_text() or ""):
-   candidate_ids.setdefault(match.group().upper(),None)
-
- roster={}
- if candidate_ids:
-  catalogue=candidate_portal_catalog(report,report["party_code"],background=True)
-  legacy_matches={}
-  for candidate in catalogue.get(report["election"],[]):
-   candidate_id=candidate["candidate_id"].upper()
-   if candidate_id in candidate_ids:
-    roster[candidate_id]=candidate
-   prefix=report["party_code"]+"-"
-   if candidate_id.startswith(prefix):
-    legacy_id=candidate_id.removeprefix(prefix)
-    legacy_matches.setdefault(legacy_id,[]).append(candidate)
-  for candidate_id in candidate_ids.keys()-roster.keys():
-   matches=legacy_matches.get(candidate_id,[])
+def history_cover_photos(document, page):
+ """Recover the existing cover's photos using their printed candidate IDs."""
+ photos={}
+ images=page.get_image_info(xrefs=True)
+ for match in _HISTORY_CANDIDATE_ID.finditer(page.get_text()):
+  for label in page.search_for(match.group()):
+   matches=[image for image in images if image["xref"]
+            and image["bbox"][2]<label.x0
+            and image["bbox"][1] <= (label.y0+label.y1)/2 <= image["bbox"][3]]
    if len(matches)==1:
-    roster[candidate_id]=matches[0]
+    photos[match.group().upper()]=document.extract_image(matches[0]["xref"])["image"]
+ return photos
 
- banner=active_brand_asset_path(report["party_code"],report=True)
- styles=getSampleStyleSheet()
- body=styles["BodyText"]
- title=ParagraphStyle("ArchivedReportTitle",parent=styles["Title"],alignment=TA_CENTER)
- story=[RLImage(banner,width=175*mm,height=35*mm,kind="proportional"),Spacer(1,4*mm),
-        Paragraph(str(escape(report["election_title"]))+" Closing Report",title),
-        Paragraph("TRAINING / SIMULATION ONLY",body),
-        Paragraph(str(escape(report["poll_station"]))+" · "+str(escape(report["stream"])),body),
-        Paragraph("Closed "+str(escape(report["closed_at"] or "time unavailable")),body),
-        Spacer(1,4*mm),Paragraph("Candidate Photos",styles["Heading2"]),
-        Paragraph("The archived tally and certification pages follow this cover.",body)]
+def history_tally_photo_cells(page, fitz):
+ """Find empty photo cells in candidate tally rows identified by candidate ID."""
+ images=[fitz.Rect(image["bbox"]) for image in page.get_image_info()]
+ cells=[]
+ tally_found=False
+ for table in page.find_tables(strategy="lines_strict").tables:
+  values=table.extract()
+  for index,header in enumerate(values):
+   titles=[re.sub(r"\s+"," ",str(value or "").strip().lower()) for value in header]
+   if titles[:4]==["rank","photo","candidate","votes"]:
+    tally_found=True
+    break
+  else:
+   continue
+  for row,layout in zip(values[index+1:],table.rows[index+1:]):
+   identity=_HISTORY_CANDIDATE_ID.findall(row[2] or "")
+   if len(identity)!=1 or not re.fullmatch(r"#?\s*\d+",(row[0] or "").strip()):
+    continue
+   if not layout.cells[1]:
+    continue
+   cell=fitz.Rect(layout.cells[1])
+   if not any(cell.contains(image.tl) and cell.intersects(image) for image in images):
+    cells.append((identity[0].upper(),cell))
+ return tally_found,cells
 
- if candidate_ids:
-  rows=[]
-  deadline=time.monotonic()+6
-  attempted=0
-  loaded=0
-  for candidate_id in candidate_ids:
-   candidate=roster.get(candidate_id,{})
-   source=candidate.get("photo_url")
-   photo=_pdf_photo(source,deadline) if source else None
-   attempted+=bool(source)
-   loaded+=bool(photo)
-   identity=Paragraph(str(escape(candidate.get("name") or candidate_id))+
-                      ("<br/>"+str(escape(candidate_id)) if candidate else ""),body)
-   rows.append([photo or Paragraph("Photo unavailable",body),identity])
-  if attempted and not loaded:
-   raise RuntimeError("Candidate photo service returned no images.")
-  photos=Table(rows,colWidths=[38*mm,132*mm],hAlign="LEFT")
-  photos.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),
-                              ("BOTTOMPADDING",(0,0),(-1,-1),8)]))
-  story.extend([Spacer(1,3*mm),photos])
- else:
-  story.append(Paragraph("Candidate IDs could not be recovered from this archived PDF.",body))
+def add_history_report_photos(report):
+ """Place photos beside saved counts, keeping the original tally and certification."""
+ import fitz
+ with fitz.open(stream=report["pdf_data"],filetype="pdf") as document:
+  photos={}
+  first_tally_page=0
+  if report["format_version"]=="history-cover-v1":
+   while first_tally_page<len(document):
+    page=document[first_tally_page]
+    text=page.get_text()
+    if first_tally_page==0:
+     if _HISTORY_COVER_TEXT not in text:
+      raise ValueError("Archived photo cover could not be identified.")
+    elif ("REPORT LOCATION IDENTIFICATION" in text
+          or ("County" in text and "Constituency" in text)
+          or history_tally_photo_cells(page,fitz)[0]):
+     break
+    photos.update(history_cover_photos(document,page))
+    first_tally_page+=1
+  placements=[]
+  tally_found=False
+  for page_number in range(first_tally_page,len(document)):
+   found,cells=history_tally_photo_cells(document[page_number],fitz)
+   tally_found=tally_found or found
+   placements.extend((page_number,identity,cell) for identity,cell in cells)
+  if not tally_found:
+   raise ValueError("Archived PDF has no identifiable tally table.")
 
- cover=BytesIO()
- SimpleDocTemplate(cover,pagesize=A4,title="Archived Closing Report").build(story)
- writer=PdfWriter()
- writer.append(PdfReader(cover),import_outline=False)
- writer.append(original,import_outline=False)
- output=BytesIO()
- writer.write(output)
- return output.getvalue()
+  missing={identity for _,identity,_ in placements if identity not in photos}
+  if missing:
+   catalogue=candidate_portal_catalog(report,report["party_code"],background=True)
+   roster={candidate["candidate_id"].upper():candidate
+           for candidate in catalogue.get(report["election"],[])}
+   deadline=time.monotonic()+6
+   for identity in sorted(missing):
+    candidate=roster.get(identity) or roster.get(report["party_code"]+"-"+identity) or {}
+    source=candidate.get("photo_url")
+    if source:
+     photo=_pdf_photo(source,deadline)
+     if photo is None:
+      raise RuntimeError("Candidate photo temporarily unavailable.")
+     photos[identity]=photo._source_buffer.getvalue()
+
+  for page_number,identity,cell in placements:
+   image=photos.get(identity)
+   if image:
+    cell=fitz.Rect(cell.x0+2,cell.y0+1,cell.x1-2,cell.y1-1)
+    if not cell.is_empty:
+     document[page_number].insert_image(cell,stream=image,keep_proportion=True)
+
+  first=document[first_tally_page]
+  banner=active_brand_asset_path(report["party_code"],report=True)
+  # The modern renderer already embeds this banner at the top of its first page.
+  if not any(fitz.Rect(image["bbox"]).width>first.rect.width*0.5
+             and image["bbox"][1]<first.rect.height*0.15 for image in first.get_image_info()):
+   media=first.mediabox
+   banner_height=86
+   first.set_mediabox(fitz.Rect(media.x0,media.y0,media.x1,media.y1+banner_height))
+   first.insert_image(fitz.Rect(20,4,first.rect.width-20,banner_height-4),filename=banner)
+  if first_tally_page:
+   document.delete_pages(0,first_tally_page-1)
+  return document.tobytes(garbage=3,deflate=True)
+
 
 def upgrade_one_history_report(retry_after):
  init_repository_db()
@@ -10345,25 +10379,25 @@ def upgrade_one_history_report(retry_after):
                    AND reports.format_version<>%s AND NOT (reports.id=ANY(%s))
                    AND octet_length(reports.pdf_data)<=%s
                  ORDER BY reports.id DESC LIMIT 1""",
-              (_HISTORY_COVER_VERSION,list(retry_after),20*1024*1024))
+              (_HISTORY_PHOTO_VERSION,list(retry_after),20*1024*1024))
   report=cur.fetchone()
  if report is None:
   return False
  try:
-  pdf=add_history_report_cover(report)
+  pdf=add_history_report_photos(report)
   with repository_db() as conn, conn.cursor() as cur:
    cur.execute("SET LOCAL lock_timeout = '500ms'")
    cur.execute("SET LOCAL statement_timeout = '2s'")
    cur.execute("""UPDATE simulation_pdf_reports SET pdf_data=%s,format_version=%s
                   WHERE id=%s AND NOT withdrawn AND format_version=%s AND deposited_at=%s""",
-               (psycopg.Binary(pdf),_HISTORY_COVER_VERSION,report["id"],
+               (psycopg.Binary(pdf),_HISTORY_PHOTO_VERSION,report["id"],
                 report["format_version"],report["deposited_at"]))
  except Exception as exc:
   retry_after[report["id"]]=time.monotonic()+300
-  app.logger.warning("Archived closing report %s cover update will retry: %s",report["id"],exc)
+  app.logger.warning("Archived closing report %s photo update will retry: %s",report["id"],exc)
  return True
 
-def run_history_report_cover_backfill():
+def run_history_report_photo_backfill():
  """Process one archived PDF at a time, outside request threads."""
  retry_after={}
  time.sleep(45)
@@ -10372,7 +10406,7 @@ def run_history_report_cover_backfill():
   try:
    updated=upgrade_one_history_report(retry_after)
   except Exception:
-   app.logger.exception("Archived closing report cover backfill will retry")
+   app.logger.exception("Archived closing report photo backfill will retry")
    updated=False
   time.sleep(45 if updated else 120)
 
@@ -10915,7 +10949,7 @@ def refresh_presentation_brand():
 if DATABASE_URL:
  threading.Thread(target=refresh_presentation_brand,name="presentation-brand-refresh",daemon=True).start()
  threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
- threading.Thread(target=run_history_report_cover_backfill,name="history-report-cover",daemon=True).start()
+ threading.Thread(target=run_history_report_photo_backfill,name="history-report-photos",daemon=True).start()
 
 
 # Begin warming database + Kobo voter tallies as soon as each Render worker is
