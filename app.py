@@ -13,7 +13,6 @@ from html import unescape
 from io import BytesIO, StringIO
 from urllib.parse import quote, urljoin, urlparse
 from xml.etree import ElementTree as ET
-from xhtml2pdf import pisa
 from zoneinfo import ZoneInfo
 from itsdangerous import URLSafeSerializer, URLSafeTimedSerializer, BadSignature
 from flask import Flask, render_template, request, redirect, url_for, session, Response, jsonify, send_file, g, stream_with_context, make_response, flash, abort
@@ -218,6 +217,7 @@ PARTY_BRANDS={
 }
 _PARTY_BRAND_CACHE={"loaded_at":0.0,"value":dict(PARTY_BRANDS["ODM"])}
 _PARTY_BRAND_LOCK=threading.Lock()
+_PARTY_BRAND_REFRESH_LOCK=threading.Lock()
 
 def voting_terminal_access_serializer():
  return URLSafeTimedSerializer(app.secret_key,salt="voting-terminal-access-backup-v1")
@@ -384,7 +384,7 @@ def stream_control_access_required(fn):
 
 @app.context_processor
 def inject_voting_agent_access():
- return {"agent_access":current_agent_access(),"party_brand":active_party_brand()}
+ return {"agent_access":current_agent_access(),"party_brand":page_party_brand()}
 
 
 def managed_data_file(configured_name):
@@ -425,17 +425,35 @@ def active_party_brand(force=False):
   code="ODM"
   if DATABASE_URL:
    try:
-    init_party_branding_db()
-    with psycopg.connect(pg_url(),row_factory=dict_row,connect_timeout=5,
-                         options="-c statement_timeout=8000") as conn:
+    with psycopg.connect(pg_url(),row_factory=dict_row,connect_timeout=3,
+                         options="-c statement_timeout=3000") as conn:
      row=conn.execute("SELECT party_code FROM app_party_branding WHERE singleton=TRUE").fetchone()
      if row:code=str(row.get("party_code") or "ODM").upper()
+   except psycopg.errors.UndefinedTable:
+    pass  # The default party applies until branding is configured.
    except Exception:
     app.logger.exception("Unable to load shared party branding; using last known setting")
     code=str((_PARTY_BRAND_CACHE.get("value") or {}).get("code") or "ODM")
   value=dict(PARTY_BRANDS.get(code,PARTY_BRANDS["ODM"]))
-  _PARTY_BRAND_CACHE.update(loaded_at=now,value=value)
+  _PARTY_BRAND_CACHE.update(loaded_at=time.time(),value=value)
   return dict(value)
+
+
+def page_party_brand():
+ """Serve the cached theme while one worker thread refreshes it."""
+ if (DATABASE_URL and time.time()-_PARTY_BRAND_CACHE["loaded_at"]>=10
+     and _PARTY_BRAND_REFRESH_LOCK.acquire(blocking=False)):
+  def refresh():
+   try:
+    active_party_brand()
+   finally:
+    _PARTY_BRAND_REFRESH_LOCK.release()
+  try:
+   threading.Thread(target=refresh,name="party-brand-refresh",daemon=True).start()
+  except RuntimeError:
+   _PARTY_BRAND_REFRESH_LOCK.release()
+   app.logger.exception("Could not schedule party branding refresh")
+ return dict(_PARTY_BRAND_CACHE["value"])
 
 
 def active_brand_asset_path(party_code=None):
@@ -444,8 +462,8 @@ def active_brand_asset_path(party_code=None):
  return os.path.join(app.root_path,"static",brand["header_file"])
 
 
-def active_brand_header_url():
- brand=active_party_brand()
+def active_brand_header_url(brand=None):
+ brand=brand or page_party_brand()
  version=brand.get("asset_version") or brand["code"]
  return url_for("party_brand_asset",kind="header",v=version)
 
@@ -453,9 +471,9 @@ def active_brand_header_url():
 @app.get("/api/party-branding")
 def party_branding_api():
  """Public, read-only configuration consumed by the other nomination services."""
- brand=active_party_brand()
+ brand=page_party_brand() if request.args.get("page")=="1" else active_party_brand()
  response=jsonify({"ok":True,"brand":brand,
-                   "header_url":urljoin(request.url_root,active_brand_header_url().lstrip("/"))})
+                   "header_url":urljoin(request.url_root,active_brand_header_url(brand).lstrip("/"))})
  response.headers["Cache-Control"]="no-store, no-cache, must-revalidate, max-age=0"
  response.headers["Pragma"]="no-cache";response.headers["Expires"]="0"
  return response
@@ -464,7 +482,7 @@ def party_branding_api():
 @app.get("/membership-voter-lookup-banner-v23-210.png")
 def membership_voter_lookup_banner_v23_210():
  """Serve the ODM banner or the universal UDA banner for the active party."""
- brand=active_party_brand()
+ brand=page_party_brand()
  filename=brand["header_file"] if brand["code"]=="UDA" else "orange_voting_banner_v23_210.png"
  path=os.path.join(app.root_path,"static",filename)
  if not os.path.isfile(path):return Response("Page banner is unavailable.",status=404,mimetype="text/plain")
@@ -477,7 +495,7 @@ def membership_voter_lookup_banner_v23_210():
 @app.get("/voter-lookup-banner-v23-212.png")
 def voter_lookup_banner_v23_212():
  """Serve the ODM banner or the universal UDA banner for the active party."""
- brand=active_party_brand()
+ brand=page_party_brand()
  filename=brand["header_file"] if brand["code"]=="UDA" else "voter_lookup_verification_banner_v23_212.png"
  path=os.path.join(app.root_path,"static",filename)
  if not os.path.isfile(path):return Response("Voter lookup banner is unavailable.",status=404,mimetype="text/plain")
@@ -537,7 +555,7 @@ def main_navigation_dashboard():
 @app.get("/party-brand/asset/<kind>")
 def party_brand_asset(kind):
  if kind not in {"header","screen","report","pdf"}:return Response("Not found",status=404)
- return send_file(active_brand_asset_path(),max_age=60,conditional=True)
+ return send_file(active_brand_asset_path(page_party_brand()["code"]),max_age=60,conditional=True)
 
 
 @app.route("/admin/party-branding",methods=["GET","POST"])
@@ -579,9 +597,10 @@ def admin_party_branding():
 def apply_party_branding_to_html(response):
  """Apply branding even to legacy templates while preserving field/API names."""
  ctype=str(response.headers.get("Content-Type") or "").lower()
- if response.direct_passthrough or "text/html" not in ctype:return response
+ if response.direct_passthrough or 300<=response.status_code<400 or "text/html" not in ctype:return response
  try:
-  brand=active_party_brand()
+  brand=page_party_brand()
+  header_url=active_brand_header_url(brand)
   html=response.get_data(as_text=True)
   # These two legacy, cache-busting image routes intentionally retain their
   # distinct ODM artwork while ODM is selected.  Under UDA they must both use
@@ -589,12 +608,12 @@ def apply_party_branding_to_html(response):
   if brand["code"]=="UDA":
    for old in ("/membership-voter-lookup-banner-v23-210.png",
                "/voter-lookup-banner-v23-212.png"):
-    html=re.sub(re.escape(old)+r"(?:\?[^\"']*)?",active_brand_header_url(),html)
+    html=re.sub(re.escape(old)+r"(?:\?[^\"']*)?",header_url,html)
   for old in ("/static/odm_screen_header.png","/static/odm_report_header.png","/static/odm_pdf_header.jpg",
               "/static/voter_verification_logo.jpeg","/static/voter_verification_logo.jpg","/static/voter_verification_logo.png"):
-   html=html.replace(old,active_brand_header_url())
+   html=html.replace(old,header_url)
   html=re.sub(r'''(?i)(?:https?://[^"']+)?/static/[^"']*(?:odm|voter_verification_logo)[^"']*\.(?:png|jpe?g)(?:\?[^"']*)?''',
-              active_brand_header_url(),html)
+              header_url,html)
   # Text-node replacement avoids renaming stable form fields such as
   # odm_membership_no, which remain part of the database/API contract.
   # Visible wording is party-neutral. Stable database/API names and saved
@@ -611,7 +630,7 @@ def apply_party_branding_to_html(response):
   <script id="party-brand-text">(()=>{{const clean=v=>v.replace(/Orange Democratic Movement/gi,'Party').replace(/\\bODM\\b/gi,'Party');const apply=()=>{{document.title=clean(document.title);const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n;while(n=w.nextNode()){{if(['SCRIPT','STYLE','TEXTAREA','OPTION'].includes(n.parentElement?.tagName))continue;n.nodeValue=clean(n.nodeValue)}}}};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',apply);else apply();}})();</script>
   <script id="party-brand-live-banner">(()=>{{
    const known=/(?:odm_screen_header|odm_report_header|odm_pdf_header|voter_verification_logo|orange_voting_banner|voter_lookup_verification_banner|membership-voter-lookup-banner|voter-lookup-banner|party-brand[/]asset[/]header)/i;
-   async function sync(){{try{{const r=await fetch('/api/party-branding?_='+Date.now(),{{cache:'no-store'}});if(!r.ok)return;const d=await r.json(),b=d.brand||{{}};if(b.code!=='UDA'||!d.header_url)return;for(const img of document.images){{const src=img.getAttribute('src')||'';if(known.test(src)&&src!==d.header_url)img.src=d.header_url+(d.header_url.includes('?')?'&':'?')+'live='+Date.now();}}}}catch(e){{}}}}
+   async function sync(){{try{{const r=await fetch('/api/party-branding?page=1&_='+Date.now(),{{cache:'no-store'}});if(!r.ok)return;const d=await r.json(),b=d.brand||{{}};const theme=document.documentElement.style;for(const color of ['primary','secondary','accent']){{if(b[color])theme.setProperty('--party-'+color,b[color]);}}if(b.code!=='UDA'||!d.header_url)return;for(const img of document.images){{const src=img.getAttribute('src')||'';if(known.test(src)&&src!==d.header_url)img.src=d.header_url+(d.header_url.includes('?')?'&':'?')+'live='+Date.now();}}}}catch(e){{}}}}
    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',sync);else sync();setInterval(sync,10000);
   }})();</script>
   <script id="render-fallback-worker">if("serviceWorker" in navigator){{window.addEventListener("load",()=>navigator.serviceWorker.register("/service-worker-v23-213.js",{{scope:"/"}}).catch(()=>{{}}));}}</script>'''
@@ -674,6 +693,11 @@ def agent_access():
  session["terminal_lease_checked_at"]=time.time()
  response=redirect(url_for("stream_control"))
  return set_voting_terminal_access_cookie(response,session["voting_agent"])
+
+
+@app.get("/healthz")
+def healthz():
+ return Response("ok\n",mimetype="text/plain")
 
 
 @app.get("/terminal-login")
@@ -767,8 +791,8 @@ def stream_finalization_status():
    with repository_db() as conn:
     with conn.cursor() as cur:
      cur.execute("""SELECT COUNT(DISTINCT election) AS n FROM simulation_pdf_reports
-                    WHERE session_date=%s AND poll_station=%s AND stream=%s""",
-                 (row.get("session_date"),poll_station,stream))
+                    WHERE session_date=%s AND poll_station=%s AND stream=%s AND closed_at=%s AND NOT withdrawn""",
+                 (row.get("session_date"),poll_station,stream,row.get("closed_at")))
      report_row=cur.fetchone()
      reports_generated=int((report_row or {}).get("n") or 0)
   return jsonify({
@@ -1310,8 +1334,23 @@ def init_repository_db():
     # Polling-station and stream names can repeat in different wards/counties.
     # Replace the legacy partial geographic uniqueness rule with the full key.
     cur.execute("ALTER TABLE simulation_pdf_reports DROP CONSTRAINT IF EXISTS simulation_pdf_reports_session_date_election_poll_station_stream_key")
+    cur.execute("ALTER TABLE simulation_pdf_reports DROP CONSTRAINT IF EXISTS simulation_pdf_reports_session_date_election_poll_station_s_key")
     cur.execute("DROP INDEX IF EXISTS uq_sim_pdf_full_geo")
-    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_pdf_party_full_geo ON simulation_pdf_reports(party_code,session_date,election,county,constituency,ward,poll_station,stream)")
+    cur.execute("ALTER TABLE simulation_pdf_reports ADD COLUMN IF NOT EXISTS withdrawn BOOLEAN NOT NULL DEFAULT FALSE")
+    cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_pdf_party_stream_close
+                   ON simulation_pdf_reports(party_code,session_date,election,county,constituency,ward,poll_station,stream,closed_at)""")
+    cur.execute("DROP INDEX IF EXISTS uq_sim_pdf_party_full_geo")
+    cur.execute("""CREATE OR REPLACE VIEW simulation_pdf_report_versions AS
+                   SELECT id,party_code,session_date,election,election_title,county,constituency,
+                          ward,poll_station,stream,closed_at,deposited_at,filename,withdrawn,
+                          ROW_NUMBER() OVER (
+                           PARTITION BY party_code,election,UPPER(TRIM(COALESCE(county,''))),
+                                        UPPER(TRIM(COALESCE(constituency,''))),UPPER(TRIM(COALESCE(ward,''))),
+                                        UPPER(TRIM(poll_station)),UPPER(TRIM(stream))
+                           ORDER BY NULLIF(closed_at,'')::timestamptz DESC NULLS LAST,
+                                    session_date DESC,deposited_at DESC,id DESC
+                          ) AS version_rank
+                   FROM simulation_pdf_reports""")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_pdf_party_election ON simulation_pdf_reports(party_code,election,deposited_at DESC,id DESC)")
     cur.execute("""
      CREATE TABLE IF NOT EXISTS simulation_opening_pdf_reports(
@@ -1729,10 +1768,10 @@ def global_lock_row(session_date,poll_station,stream):
    """,(session_date,poll_station,stream))
    return cur.fetchone()
 
-def claim_global_lock(lock_data, owner_token):
+def claim_global_lock(lock_data, owner_token, *, allow_create=True):
  """
  Atomically reserve one stream to one device for the day.
- Returns (True, row) when this device owns/claimed it; (False, row) when another device owns it.
+ Return whether the claim succeeded, the central row, and whether it was newly created.
  """
  if not DATABASE_URL:
   raise RuntimeError("Global device locking is not configured. Set DATABASE_URL to Render PostgreSQL.")
@@ -1741,17 +1780,19 @@ def claim_global_lock(lock_data, owner_token):
  th=token_hash(owner_token)
  with central_control_db() as conn:
   with conn.cursor() as cur:
-   cur.execute("""
-    INSERT INTO simulation_terminal_locks(
-      session_date,poll_station,stream,county,constituency,ward,poll_station_code,owner_token_hash,locked_at,voting_method,released_at
-    ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL)
-    ON CONFLICT (session_date,poll_station,stream) DO NOTHING
-   """,(
-    lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],
-    lock_data.get("county",""),lock_data.get("constituency",""),lock_data.get("ward",""),
-    lock_data.get("poll_station_code",""),th,now,lock_data.get("voting_method")
-   ))
-   claimed=cur.rowcount==1
+   claimed=False
+   if allow_create:
+    cur.execute("""
+     INSERT INTO simulation_terminal_locks(
+       session_date,poll_station,stream,county,constituency,ward,poll_station_code,owner_token_hash,locked_at,voting_method,released_at
+     ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL)
+     ON CONFLICT (session_date,poll_station,stream) DO NOTHING
+    """,(
+     lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],
+     lock_data.get("county",""),lock_data.get("constituency",""),lock_data.get("ward",""),
+     lock_data.get("poll_station_code",""),th,now,lock_data.get("voting_method")
+    ))
+    claimed=cur.rowcount==1
    cur.execute("""
     SELECT * FROM simulation_terminal_locks
     WHERE session_date=%s AND poll_station=%s AND stream=%s
@@ -1760,13 +1801,13 @@ def claim_global_lock(lock_data, owner_token):
    row=cur.fetchone()
   if lock_data.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
    conn.rollback()
-   return False,None
+   return False,None,False
   conn.commit()
  if claimed:
-  return True,row
- # A formally closed stream can never be reopened on the same election/session date.
- if row and row.get("closed_at"):
-  return False,row
+  return True,row,True
+ # A terminal claim cannot reopen a formally closed stream.
+ if row and (row.get("closed_at") or row.get("voting_method") not in (None,"",lock_data["voting_method"])):
+  return False,row,False
 
  # If an earlier record was explicitly released by the owning device, allow a fresh claim.
  if row and row.get("released_at"):
@@ -1774,11 +1815,12 @@ def claim_global_lock(lock_data, owner_token):
    with conn.cursor() as cur:
     cur.execute("""
      UPDATE simulation_terminal_locks
-     SET county=%s,constituency=%s,ward=%s,poll_station_code=%s,owner_token_hash=%s,locked_at=%s,voting_method=%s,released_at=NULL
+     SET county=%s,constituency=%s,ward=%s,poll_station_code=%s,owner_token_hash=%s,voting_method=%s,released_at=NULL
      WHERE session_date=%s AND poll_station=%s AND stream=%s AND released_at IS NOT NULL AND closed_at IS NULL
+       AND (voting_method IS NULL OR voting_method='' OR voting_method=%s)
     """,(
      lock_data.get("county",""),lock_data.get("constituency",""),lock_data.get("ward",""),
-     lock_data.get("poll_station_code",""),th,now,lock_data.get("voting_method"),lock_data["session_date"],lock_data["poll_station"],lock_data["stream"]
+     lock_data.get("poll_station_code",""),th,lock_data.get("voting_method"),lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],lock_data["voting_method"]
     ))
     reclaimed=cur.rowcount==1
     cur.execute("""
@@ -1789,10 +1831,10 @@ def claim_global_lock(lock_data, owner_token):
     row=cur.fetchone()
    if lock_data.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
     conn.rollback()
-    return False,None
+    return False,None,False
    conn.commit()
-  return reclaimed,row
- return bool(row and hmac.compare_digest(row.get("owner_token_hash",""),th)),row
+  return reclaimed,row,False
+ return bool(row and hmac.compare_digest(row.get("owner_token_hash",""),th)),row,False
 
 def owns_global_lock(lock_data, owner_token):
  if not lock_data or not owner_token or not DATABASE_URL:
@@ -1813,7 +1855,7 @@ def mark_global_stream_closed(lock_data, owner_token):
     UPDATE simulation_terminal_locks
     SET closed_at=%s
     WHERE session_date=%s AND poll_station=%s AND stream=%s
-      AND owner_token_hash=%s AND closed_at IS NULL
+      AND owner_token_hash=%s AND closed_at IS NULL AND released_at IS NULL
    """,(now,lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],token_hash(owner_token)))
    ok=cur.rowcount==1
    if not ok:
@@ -1836,8 +1878,8 @@ def mark_global_stream_closed(lock_data, owner_token):
 def admin_reopen_global_stream(lock_data):
  """
  Administrator-only override used to reopen a formally closed TRAINING stream.
- The original remote voting terminal remains the lock owner, while all
- existing simulated votes remain intact.
+ An active device retains ownership. A released lock stays available to
+ the authenticated station terminal, and recorded votes remain intact.
  """
  if not DATABASE_URL or not lock_data:
   return False
@@ -1856,7 +1898,7 @@ def admin_reopen_global_stream(lock_data):
     raise ValueError("A stream cannot reopen after its paper tally has been submitted and locked.")
    cur.execute("""
     UPDATE simulation_terminal_locks
-    SET released_at=NULL, closed_at=NULL
+    SET closed_at=NULL
     WHERE session_date=%s AND poll_station=%s AND stream=%s
       AND closed_at IS NOT NULL
    """,(lock_data["session_date"],lock_data["poll_station"],lock_data["stream"]))
@@ -1884,19 +1926,13 @@ def restore_remote_owner_after_reopen(lock_data,owner_token):
   conn.commit()
  return restored
 
-def delete_repository_reports_for_stream(session_date,poll_station,stream):
- """Remove stale PDFs when a closed training stream is reopened.
- Fresh PDFs will be generated after the stream is closed again."""
+def unlock_paper_tallies_for_reopen(session_date,poll_station,stream):
+ """Allow a reopened stream to submit an updated cumulative paper tally."""
  if not DATABASE_URL:
-  return 0
+  return
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute("""
-    DELETE FROM simulation_pdf_reports
-    WHERE session_date=%s AND poll_station=%s AND stream=%s
-   """,(session_date,poll_station,stream))
-   n=cur.rowcount
    # A reopened stream may admit more paper voters. Unlock the previous paper
    # submission so the cumulative physical count can be entered again after
    # the next close.
@@ -1907,8 +1943,6 @@ def delete_repository_reports_for_stream(session_date,poll_station,stream):
     WHERE session_date=%s AND poll_station=%s AND stream=%s""",
     (session_date,poll_station,stream))
   conn.commit()
- invalidate_repository_cache()
- return n
 
 def release_global_lock(lock_data, owner_token):
  """
@@ -2915,7 +2949,7 @@ def stream_session(poll_station,stream,session_date=None):
  c=con(); row=c.execute("SELECT * FROM stream_sessions WHERE session_date=? AND poll_station=? AND stream=?",
  (session_date,poll_station,stream)).fetchone(); c.close(); return row
 
-def recover_local_stream_session(lock):
+def recover_local_stream_session(lock, central=None):
  """Rebuild an ephemeral SQLite stream row from its central PostgreSQL lock.
 
  Render deployments can replace the local filesystem while the signed browser
@@ -2926,7 +2960,8 @@ def recover_local_stream_session(lock):
  session_date=str(lock.get("session_date") or today_iso())
  station=str(lock.get("poll_station") or "").strip();stream=str(lock.get("stream") or "").strip()
  if not station or not stream:return None
- central=global_lock_row(session_date,station,stream)
+ if central is None:
+  central=global_lock_row(session_date,station,stream)
  if not central:return None
  opened_at=str(central.get("locked_at") or kenya_now().isoformat(timespec="seconds"))
  closed_at=central.get("closed_at") or None
@@ -3575,6 +3610,10 @@ def stream_control():
   and current_lock.get("stream")==row["stream"]
  )
 
+ is_admin=repository_admin_logged_in()
+ if is_admin and not session.get("data_files_csrf"):
+  session["data_files_csrf"]=secrets.token_urlsafe(32)
+
  return render_template(
   "stream_control.html",
   row=row,poll_station=ps,stream=st,
@@ -3585,7 +3624,7 @@ def stream_control():
   can_close_now=official_close_reached(),
   official_close_time=close_time_message(),
   owns_current_stream=owns_current,
-  stream_admin_logged_in=repository_admin_logged_in(),
+  stream_admin_logged_in=is_admin,
   agent_access=current_agent_access(),
   error=recovery_error,
   reopened_notice=session.pop("stream_reopened_notice","") or session.pop("terminal_reset_notice","")
@@ -3593,76 +3632,50 @@ def stream_control():
 
 @app.post("/stream/admin-reopen")
 def admin_reopen_stream():
+ admin_page=url_for("admin_data_files",view="closed-streams",_anchor="closed-stream-administration")
  if not repository_admin_logged_in():
-  ps=(request.form.get("poll_station") or "").strip()
-  st=(request.form.get("stream") or "").strip()
-  nxt=url_for("stream_control",poll_station=ps,stream=st)
-  return redirect(url_for("repository_admin_login",next=nxt))
+  return redirect(url_for("repository_admin_login",next=admin_page))
+
+ token=session.get("data_files_csrf")
+ if not token or not hmac.compare_digest(request.form.get("csrf_token",""),token):
+  session["data_files_error"]="Security token expired. Reload the page and try again."
+  return redirect(admin_page)
 
  ps=(request.form.get("poll_station") or "").strip()
  st=(request.form.get("stream") or "").strip()
- requested_session_date=(request.form.get("session_date") or "").strip()
+ session_date=(request.form.get("session_date") or "").strip() or today_iso()
  if not ps or not st:
-  return redirect(url_for("stream_control"))
+  return redirect(admin_page)
 
- row=stream_session(ps,st,requested_session_date or None)
- session_date=str(row["session_date"] or today_iso()) if row else today_iso()
- if requested_session_date:session_date=requested_session_date
- central=global_lock_row(session_date,ps,st) if DATABASE_URL else None
- if row is None and central:
-  try:
-   row=recover_local_stream_session({
-    "session_date":session_date,"poll_station":ps,"stream":st,
-    "county":central.get("county") or "","constituency":central.get("constituency") or "",
-    "ward":central.get("ward") or "","poll_station_code":central.get("poll_station_code") or ""
-   })
-  except Exception as exc:
-   app.logger.warning("Admin reopen local-state recovery deferred: %s",exc)
- if not row or not row["closed_at"] or not central or not central.get("closed_at"):
-  return render_template(
-   "stream_control.html",row=row,poll_station=ps,stream=st,
-   open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
-   report_header_image_url=REPORT_HEADER_IMAGE_URL,
-   error="ADMIN REOPEN BLOCKED: this stream is not recorded as formally closed in both the local and central training records.",
-   can_close_now=official_close_reached(),official_close_time=close_time_message(),
-   owns_current_stream=False,stream_admin_logged_in=True
-  )
-
- lock_data={
-  "session_date":session_date,
-  "county":central.get("county") or row["county"] or "",
-  "constituency":central.get("constituency") or row["constituency"] or "",
-  "ward":central.get("ward") or row["ward"] or "",
-  "poll_station":ps,"stream":st,
-  "poll_station_code":central.get("poll_station_code") or row["poll_station_code"] or ""
- }
+ lock_data={"session_date":session_date,"poll_station":ps,"stream":st}
  try:
   if not admin_reopen_global_stream(lock_data):
-   raise RuntimeError("central closed-stream record could not be reopened")
- except Exception as exc:
-  return render_template(
-   "stream_control.html",row=row,poll_station=ps,stream=st,
-   open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
-   report_header_image_url=REPORT_HEADER_IMAGE_URL,
-   error=f"ADMIN REOPEN FAILED: {exc}",
-   can_close_now=False,official_close_time=close_time_message(),
-   owns_current_stream=False,stream_admin_logged_in=True
-  )
+   raise ValueError("The central record does not show this stream as formally closed for the selected date.")
+ except ValueError as exc:
+  session["data_files_error"]=f"ADMIN REOPEN FAILED: {exc}"
+  return redirect(admin_page)
+ except Exception:
+  app.logger.exception("Central stream reopen failed for %s / %s",ps,st)
+  session["data_files_error"]="ADMIN REOPEN FAILED: The central stream database could not confirm the change."
+  return redirect(admin_page)
 
- # Preserve every existing simulated vote; only reopen the stream status.
- c=con()
- c.execute("UPDATE stream_sessions SET closed_at=NULL WHERE id=?",(row["id"],))
- c.commit(); c.close()
-
- # PDFs generated at the earlier close are now stale because additional voters
- # may participate. Remove only this stream's repository copies; the final close
- # will generate fresh reports containing the complete totals.
+ # The central reopen is committed. Refresh any local copy if present.
  try:
-  delete_repository_reports_for_stream(session_date,ps,st)
- except Exception as exc:
-  app.logger.warning("Could not remove stale repository PDFs during reopen: %s",exc)
+  sync_local_stream_session(lock_data)
+ except Exception:
+  app.logger.exception("Local stream sync deferred after reopen for %s / %s",ps,st)
 
- session["stream_reopened_notice"]="ADMIN REOPEN COMPLETE: this training stream is open again. Existing votes were preserved and new eligible voters may continue."
+ # Keep the last published PDFs until a new close is successfully deposited.
+ try:
+  unlock_paper_tallies_for_reopen(session_date,ps,st)
+ except Exception as exc:
+  app.logger.warning("Could not unlock paper tallies during reopen: %s",exc)
+
+ notice=f"ADMIN REOPEN COMPLETE: {ps} / {st} is open again. Existing votes were preserved."
+ if request.form.get("from_admin_data_files"):
+  session["data_files_message"]=notice
+ else:
+  session["stream_reopened_notice"]=notice
  session.pop("post_reset_new_stream_locked",None)
  session.pop("awaiting_new_stream_after_reset",None)
  session.pop("terminal_reset_completed",None)
@@ -3671,8 +3684,9 @@ def admin_reopen_stream():
                _WOMAN_REP_DASHBOARD_CACHE,_MNA_DASHBOARD_CACHE,_MCA_DASHBOARD_CACHE):
   cache["payload"]=None
 
- resp=redirect(url_for("stream_control",poll_station=ps,stream=st))
- return resp
+ if request.form.get("from_admin_data_files"):
+  return redirect(admin_page)
+ return redirect(url_for("stream_control",poll_station=ps,stream=st))
 
 @app.post("/stream/open")
 @agent_access_required
@@ -3698,7 +3712,7 @@ def open_stream():
    error="OPENING BLOCKED: select a polling station and stream, then try again."
   ),400
 
- # A formally closed stream can only be reopened through the authenticated administrator override.
+ # Keep the local opening record. PostgreSQL decides whether it is still closed.
  try:
   previous_session=stream_session(ps,st)
  except Exception as exc:
@@ -3709,14 +3723,6 @@ def open_stream():
    report_header_image_url=REPORT_HEADER_IMAGE_URL,
    error=f"OPENING TEMPORARILY UNAVAILABLE: the terminal stream database did not respond. Wait a few seconds and retry. {exc}"
   ),503
- if previous_session and previous_session["closed_at"]:
-  return render_template(
-   "stream_control.html",row=previous_session,poll_station=ps,stream=st,
-   open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
-   report_header_image_url=REPORT_HEADER_IMAGE_URL,
-   error="REOPENING BLOCKED: this voting stream is formally closed. An administrator must use the Admin Reopen control.",
-   can_close_now=official_close_reached(),official_close_time=close_time_message()
-  )
 
  # Read the signed local assignment without performing a separate central DB
  # lookup. claim_global_lock() below atomically checks the authoritative row,
@@ -3755,7 +3761,8 @@ def open_stream():
             "ward":str(agent.get("ward") or "").strip(),"poll_station":ps,"stream":st,
             "poll_station_code":str(agent.get("poll_station_code") or "").strip(),"session_date":today_iso(),
             "voting_method":agent["voting_method"]}
- owner_token=request.cookies.get(TERMINAL_OWNER_COOKIE,"") or secrets.token_urlsafe(32)
+ existing_owner=request.cookies.get(TERMINAL_OWNER_COOKIE,"")
+ owner_token=existing_owner or secrets.token_urlsafe(32)
 
  pending_release=pending_terminal_release()
  if pending_release:
@@ -3778,7 +3785,10 @@ def open_stream():
    ),409
 
  try:
-  claimed,central_row=claim_global_lock(lock_data,owner_token)
+  claimed,central_row,new_stream=claim_global_lock(
+   lock_data,owner_token,
+   allow_create=not (previous_session and previous_session["closed_at"])
+  )
  except Exception as exc:
   app.logger.exception("Could not atomically claim central stream lock for %s / %s",ps,st)
   return render_template(
@@ -3791,7 +3801,9 @@ def open_stream():
  if not claimed:
   if agent.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
    return Response(ELECTRONIC_CLOSE_NOTICE,status=409)
-  if central_row and central_row.get("closed_at"):
+  if (central_row and central_row.get("closed_at")) or (
+   central_row is None and previous_session and previous_session["closed_at"]
+  ):
    return render_template(
     "stream_control.html",row=previous_session,poll_station=ps,stream=st,
     open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
@@ -3799,6 +3811,8 @@ def open_stream():
     error="REOPENING BLOCKED: this voting stream is formally closed. An administrator must use the Admin Reopen control.",
     can_close_now=official_close_reached(),official_close_time=close_time_message()
    )
+  if central_row and central_row.get("voting_method") not in (None,"",lock_data["voting_method"]):
+   return Response("Choose the stream's original voting method when pairing the terminals.",status=409)
   locked_at=(central_row or {}).get("locked_at","")
   return render_template(
    "stream_control.html",row=None,poll_station=ps,stream=st,
@@ -3817,29 +3831,39 @@ def open_stream():
 
  c=None
  try:
-  c=con()
-  c.execute("""INSERT OR IGNORE INTO stream_sessions
-  (session_date,county,constituency,ward,poll_station,stream,poll_station_code,opened_at,
-   opening_zero_votes,opening_precast_voters,opening_lat,opening_lon,opening_accuracy)
-  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",(today_iso(),str(agent.get("county") or "").strip(),str(agent.get("constituency") or "").strip(),str(agent.get("ward") or "").strip(),ps,st,
-   str(agent.get("poll_station_code") or "").strip(),now,1 if precast==0 else 0,precast,opening_lat,opening_lon,opening_accuracy))
-  c.commit()
+  if previous_session:
+   if previous_session["closed_at"]:
+    c=con()
+    c.execute("UPDATE stream_sessions SET closed_at=NULL WHERE id=?",(previous_session["id"],))
+    c.commit()
+  elif not new_stream:
+   if recover_local_stream_session(lock_data,central_row) is None:
+    raise RuntimeError("The existing central stream could not be restored locally.")
+  else:
+   c=con()
+   c.execute("""INSERT OR IGNORE INTO stream_sessions
+   (session_date,county,constituency,ward,poll_station,stream,poll_station_code,opened_at,
+    opening_zero_votes,opening_precast_voters,opening_lat,opening_lon,opening_accuracy)
+   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",(today_iso(),str(agent.get("county") or "").strip(),str(agent.get("constituency") or "").strip(),str(agent.get("ward") or "").strip(),ps,st,
+    str(agent.get("poll_station_code") or "").strip(),now,1 if precast==0 else 0,precast,opening_lat,opening_lon,opening_accuracy))
+   c.commit()
  except Exception:
   if c is not None:
    try: c.rollback()
    except Exception: pass
   # Do not strand a central lock when the local stream record could not be
   # created. Releasing it lets the same terminal safely retry the operation.
-  try:
-   release_global_lock(lock_data,owner_token)
-  except Exception as release_exc:
-   app.logger.warning("Could not release central lock after local open failure: %s",release_exc)
+  if new_stream or not existing_owner:
+   try:
+    release_global_lock(lock_data,owner_token)
+   except Exception as release_exc:
+    app.logger.warning("Could not release central lock after local open failure: %s",release_exc)
   app.logger.exception("Local stream creation failed for %s / %s",ps,st)
   return render_template(
    "stream_control.html",row=None,poll_station=ps,stream=st,
    open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
    report_header_image_url=REPORT_HEADER_IMAGE_URL,
-   error="OPENING FAILED: the terminal database could not create this stream. The central lock was released; please select the stream and try again."
+   error="OPENING FAILED: the terminal database could not create this stream. Please retry from Stream Control."
   )
  finally:
   if c is not None:
@@ -3857,13 +3881,14 @@ def open_stream():
  # Opening is already committed locally and centrally. Repository generation
  # runs independently so a slow candidate image/service cannot delay the
  # officer's transition to the opened-stream control page.
- defer_opening_report_deposit({
-  "session_date":today_iso(),"county":str(agent.get("county") or "").strip(),
-  "constituency":str(agent.get("constituency") or "").strip(),"ward":str(agent.get("ward") or "").strip(),
-  "poll_station":ps,"stream":st,"opened_at":now,"poll_station_code":agent.get("poll_station_code",""),
-  "opening_precast_voters":precast,
-  "opening_lat":opening_lat,"opening_lon":opening_lon,"opening_accuracy":opening_accuracy
- })
+ if new_stream and not previous_session:
+  defer_opening_report_deposit({
+   "session_date":today_iso(),"county":str(agent.get("county") or "").strip(),
+   "constituency":str(agent.get("constituency") or "").strip(),"ward":str(agent.get("ward") or "").strip(),
+   "poll_station":ps,"stream":st,"opened_at":now,"poll_station_code":agent.get("poll_station_code",""),
+   "opening_precast_voters":precast,
+   "opening_lat":opening_lat,"opening_lon":opening_lon,"opening_accuracy":opening_accuracy
+  })
 
  resp=redirect(url_for("stream_control",poll_station=ps,stream=st))
  resp.set_cookie(TERMINAL_LOCK_COOKIE,terminal_serializer().dumps(lock_data),
@@ -4106,8 +4131,8 @@ def paper_tally():
         # Remove the invalid legacy lock and any electronic-only PDFs it
         # allowed. Corrected reports will be regenerated from combined totals.
         cur.execute("""DELETE FROM simulation_pdf_reports
-         WHERE session_date=%s AND poll_station=%s AND stream=%s""",
-         (ref["session_date"],ref["poll_station"],ref["stream"]))
+         WHERE session_date=%s AND poll_station=%s AND stream=%s AND closed_at=%s""",
+         (ref["session_date"],ref["poll_station"],ref["stream"],closed["closed_at"]))
         cur.execute("""DELETE FROM simulation_certified_stream_tallies
          WHERE session_date=%s AND poll_station=%s AND stream=%s""",
          (ref["session_date"],ref["poll_station"],ref["stream"]))
@@ -4571,12 +4596,15 @@ def cast():
   init_dashboard_db(); init_voter_access_db()
   with central_control_db() as conn:
    with conn.cursor() as cur:
-    cur.execute("""SELECT closed_at,released_at FROM simulation_terminal_locks
+    cur.execute("""SELECT closed_at,released_at,owner_token_hash FROM simulation_terminal_locks
                    WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",
                 (session_date,geo["poll_station"],geo["stream"]))
     open_stream_lock=cur.fetchone()
     if not open_stream_lock or open_stream_lock.get("closed_at") or open_stream_lock.get("released_at"):
      raise ValueError("The stream is no longer open. This ballot was not saved.")
+    owner=request.cookies.get(TERMINAL_OWNER_COOKIE,"")
+    if not owner or not hmac.compare_digest(open_stream_lock.get("owner_token_hash") or "",token_hash(owner)):
+     raise ValueError("This Voting Terminal no longer owns the stream. This ballot was not saved.")
     cur.execute("""INSERT INTO voter_status(election_id,national_id)
                    VALUES(%s,%s) ON CONFLICT(election_id,national_id) DO NOTHING""",
                 (ELECTION_ID,voter))
@@ -4974,8 +5002,7 @@ def refresh_dashboard_register_cache():
 def dashboard_registered_metadata():
  # Read the durable aggregate off the request path, including on cache hits.
  refresh_dashboard_register_cache()
- # Cold Render workers begin loading the two registers immediately. Dashboard
- # requests use the last good tally while that refresh runs.
+ # On the first dashboard request per worker, warm the combined register in the background.
  if not _REGISTERED_TOTAL_CACHE.get("breakdown"):
   refresh_registered_tallies_background()
  return {
@@ -6410,6 +6437,7 @@ def render_tally_pdf(report_html, ref=None):
  html='<!doctype html><html><head><meta charset="utf-8"><style>'+css+' .pdf-odm-header{text-align:center;margin:0 0 4px}.pdf-odm-header img{width:100%;height:auto}.pdf-stream-ident{border:1px solid #9a9a9a;background:#f7f7f7;padding:7px 9px;margin:0 0 10px;font-size:10.5pt;line-height:1.35}.pdf-stream-ident .pdf-ident-title{text-align:center;font-weight:700;font-size:11pt;margin:0 0 5px}.pdf-stream-ident table{width:100%;border-collapse:collapse;margin:0}.pdf-stream-ident td{width:50%;border:1px solid #c5c5c5;padding:5px 7px;vertical-align:top}</style></head><body>'+pdf_header_html+geo_ident+'<div style="font-weight:700;color:#9b0000;margin-bottom:5px;font-size:9pt">TRAINING / SIMULATION ONLY — no official vote was cast.</div>'+report_html+'</body></html>'
  buf=BytesIO()
  try:
+  from xhtml2pdf import pisa
   result=pisa.CreatePDF(html,dest=buf,encoding="utf-8",path=request.host_url)
   if result.err: raise RuntimeError("PDF rendering failed")
   pdf=buf.getvalue()
@@ -6442,9 +6470,9 @@ def repository_counts(force=False,party_code=None):
  with repository_db() as conn:
   with conn.cursor() as cur:
    if party_code=="ALL":
-    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_reports GROUP BY election")
+    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_report_versions WHERE version_rank=1 AND NOT withdrawn GROUP BY election")
    else:
-    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_reports WHERE party_code=%s GROUP BY election",(party_code,))
+    cur.execute("SELECT election,COUNT(*) AS report_count FROM simulation_pdf_report_versions WHERE version_rank=1 AND NOT withdrawn AND party_code=%s GROUP BY election",(party_code,))
    value={r['election']:int(r['report_count']) for r in cur.fetchall()}
  return dict(value)
 
@@ -6489,9 +6517,10 @@ def repository_filter_sets(election,filters):
  _REPO_FILTER_CACHE[key]=(now,{k:list(v) for k,v in result.items()})
  return result
 
-def repository_category_rows(election,filters,page=1,per_page=50):
+def repository_category_rows(election,filters,page=1,per_page=50,history=False):
  init_repository_db()
- where=['election=%s']; params=[election]
+ version_condition='version_rank>1' if history else 'version_rank=1'
+ where=['election=%s',version_condition,'NOT withdrawn']; params=[election]
  party_code=requested_report_party(filters.get("party_code"))
  if party_code!="ALL":
   where.append('party_code=%s');params.append(party_code)
@@ -6503,10 +6532,10 @@ def repository_category_rows(election,filters,page=1,per_page=50):
  base=' AND '.join(where)
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_pdf_reports WHERE {base}",params)
+   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_pdf_report_versions WHERE {base}",params)
    total=int(cur.fetchone()['n'])
    cur.execute(f"""SELECT id,party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename
-    FROM simulation_pdf_reports WHERE {base}
+    FROM simulation_pdf_report_versions WHERE {base}
     ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
    rows=cur.fetchall()
  return rows,total
@@ -6623,10 +6652,10 @@ def deposit_report():
    with conn.cursor() as cur:
     cur.execute("""SELECT id, filename, format_version, closed_at FROM simulation_pdf_reports
                    WHERE party_code=%s AND session_date=%s AND election=%s AND county=%s AND constituency=%s
-                     AND ward=%s AND poll_station=%s AND stream=%s
+                     AND ward=%s AND poll_station=%s AND stream=%s AND closed_at=%s AND NOT withdrawn
                    LIMIT 1""",
                 (party_code,ref.get('session_date',today_iso()),election,ref.get('county',''),ref.get('constituency',''),
-                 ref.get('ward',''),ref.get('poll_station',''),ref.get('stream','')))
+                 ref.get('ward',''),ref.get('poll_station',''),ref.get('stream',''),row['closed_at']))
     existing=cur.fetchone()
   if existing and existing.get('format_version')==TALLY_REPORT_FORMAT_VERSION and existing.get('closed_at')==row['closed_at']:
    return jsonify({"ok":True,"filename":existing.get('filename') or filename,"already_exists":True})
@@ -6649,7 +6678,7 @@ def deposit_report():
      return jsonify(ok=False,error="The stream was reopened. Refresh the tally page after it closes again."),409
     cur.execute("""INSERT INTO simulation_pdf_reports(party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename,pdf_data,format_version)
      VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-     ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream) DO UPDATE SET election_title=EXCLUDED.election_title,closed_at=EXCLUDED.closed_at,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
+     ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream,closed_at) DO UPDATE SET withdrawn=FALSE,election_title=EXCLUDED.election_title,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
      (party_code,ref.get('session_date',today_iso()),election,title,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),ref.get('poll_station',''),ref.get('stream',''),row['closed_at'] if row else '',now,filename,psycopg.Binary(pdf),TALLY_REPORT_FORMAT_VERSION))
    conn.commit()
  except Exception:
@@ -8613,7 +8642,7 @@ def admin_master_register_schema():
   except Exception as exc:
    app.logger.exception("Master register schema migration failed")
    session["data_files_error"]="Schema migration failed: "+str(exc)
- return redirect(url_for("admin_data_files")+"#master-register-database")
+ return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
 
 
 @app.post("/admin/data-files/master-register/import")
@@ -8630,7 +8659,7 @@ def admin_master_register_import():
   _MASTER_REGISTER_IMPORT_STATE.update(running=True,message="Import queued…",error="",started_at=kenya_now().isoformat(timespec="seconds"))
   threading.Thread(target=import_current_kobo_register_worker,name="master-register-import",daemon=True).start()
   session["data_files_message"]="The Kobo register import has started. Reload this page to see its progress and validation counts."
- return redirect(url_for("admin_data_files")+"#master-register-database")
+ return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
 
 
 @app.post("/admin/data-files/master-register/promote/<batch_id>")
@@ -8647,7 +8676,7 @@ def admin_master_register_promote(batch_id):
   except Exception as exc:
    app.logger.exception("Master register activation failed")
    session["data_files_error"]="Register activation blocked: "+str(exc)
- return redirect(url_for("admin_data_files")+"#master-register-database")
+ return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
 
 
 @app.route("/admin/data-files/terminal-resets",methods=["GET","POST"])
@@ -8680,18 +8709,38 @@ def admin_terminal_resets():
   elif not AGENT_SSO_SECRET:
    flash("Terminal reset bridge is not configured. Set the same AGENT_SSO_SECRET on both Render services.","error")
   else:
+   assigned=[row for row in assignments if str(row.get("entrance_id") or "").strip()==terminal_id]
+   if len(assigned)!=1:
+    flash("This entrance terminal does not have a unique station and stream assignment.","error")
+    return redirect(url_for("admin_terminal_resets",**{key:value for key,value in filters.items() if value}))
+   assignment=assigned[0]
+   reset_key=(today_iso(),assignment["polling_station"],assignment["stream"])
    try:
+    current_lock=global_lock_row(*reset_key)
     response=requests.post(
      f"{VOTER_VERIFICATION_BASE_URL}/api/admin/terminal-sessions/{quote(terminal_id,safe='')}/release",
      headers={"X-Terminal-Bridge-Secret":AGENT_SSO_SECRET},timeout=(4,10))
     payload=response.json() if response.content else {}
-    if response.ok and payload.get("ok"):
-     flash("Verification and Voting Terminal sessions were released. This station can now log in again.","success")
-    else:
-     flash(str(payload.get("message") or payload.get("error") or "The station terminal could not be reset."),"error")
    except Exception:
     app.logger.exception("Station terminal admin reset failed")
-    flash("The Verification service could not be reached. No terminal session was changed. Retry shortly.","error")
+    flash("The station reset could not be confirmed. Check both terminal sessions and retry if needed.","error")
+   else:
+    if response.ok and payload.get("ok"):
+     try:
+      if current_lock and not current_lock.get("released_at"):
+       with central_control_db() as conn, conn.cursor() as cur:
+        cur.execute("""UPDATE simulation_terminal_locks SET released_at=%s
+                       WHERE session_date=%s AND poll_station=%s AND stream=%s
+                         AND owner_token_hash=%s AND released_at IS NULL""",(
+         kenya_now().isoformat(timespec="seconds"),*reset_key,current_lock["owner_token_hash"]))
+        conn.commit()
+     except Exception:
+      app.logger.exception("Could not release the station stream lock after terminal reset")
+      flash("Both terminal sessions were signed out, but the stream lock release could not be confirmed.","error")
+     else:
+      flash("Verification and Voting Terminal sessions were released. This station can now log in again.","success")
+    else:
+     flash(str(payload.get("message") or payload.get("error") or "The station terminal could not be reset."),"error")
   return redirect(url_for("admin_terminal_resets",**{key:value for key,value in filters.items() if value}))
  terminals=[];error=None
  if not filters["county"]:
@@ -8805,11 +8854,22 @@ def admin_data_files():
 
  files=[]
  for key,spec in DATA_FILE_SPECS.items():
-  path=managed_data_file(spec["configured"]())
+  configured_name=spec["configured"]()
+  packaged=os.path.join(app.root_path,configured_name)
+  uploaded=os.path.join(DATA_UPLOAD_DIR,os.path.basename(configured_name)) if DATA_UPLOAD_DIR else packaged
+  try:
+   info=os.stat(uploaded)
+  except FileNotFoundError:
+   try:
+    info=os.stat(packaged)
+   except OSError:
+    info=None
+  except OSError:
+   info=None
   files.append({
-   "key":key,"label":spec["label"],"filename":os.path.basename(path),
-   "size":os.path.getsize(path) if os.path.isfile(path) else 0,
-   "modified":datetime.fromtimestamp(os.path.getmtime(path),KENYA_TZ).isoformat(timespec="seconds") if os.path.isfile(path) else "Missing"
+   "key":key,"label":spec["label"],"filename":os.path.basename(configured_name),
+   "size":info.st_size if info else 0,
+   "modified":datetime.fromtimestamp(info.st_mtime,KENYA_TZ).isoformat(timespec="seconds") if info else "Missing"
   })
  # Do not call Kobo while rendering this page. A slow or paginated Kobo media
  # response previously held the whole admin page until Render returned 502.
@@ -8819,28 +8879,24 @@ def admin_data_files():
   "filename":MEMBERSHIP_CSV_FILENAME,"size":0,
   "modified":"Live details are checked only when an action is requested", "remote":True,
  })
+ show_closed_streams=request.args.get("view")=="closed-streams"
  closed_streams=[]
  closed_streams_error=""
- try:
-  # This is a display-only query. Do not run con() schema maintenance or wait
-  # 30 seconds behind an active vote/report transaction while loading admin.
-  c=sqlite3.connect(DB,timeout=1)
-  c.row_factory=sqlite3.Row
-  c.execute("PRAGMA busy_timeout=1000")
+ if show_closed_streams:
   try:
-   closed_streams=c.execute("""SELECT session_date,county,constituency,ward,
-                                      poll_station,stream,closed_at
-                               FROM stream_sessions
-                               WHERE closed_at IS NOT NULL
-                               ORDER BY closed_at DESC,poll_station,stream""").fetchall()
-  finally:
-   c.close()
- except Exception as exc:
-  app.logger.exception("Admin closed-stream list could not be loaded")
-  closed_streams_error="Closed voting streams could not be loaded: "+str(exc)
+   with central_control_db() as conn, conn.cursor() as cur:
+    cur.execute("""SELECT session_date,county,poll_station,stream,closed_at
+                   FROM simulation_terminal_locks
+                   WHERE closed_at IS NOT NULL
+                   ORDER BY closed_at DESC,poll_station,stream""")
+    closed_streams=cur.fetchall()
+  except Exception:
+   app.logger.exception("Admin closed-stream list could not be loaded")
+   closed_streams_error="The central closed-stream list could not be loaded. Reload this page to retry."
+ show_master_batches=request.args.get("view")=="master-batches"
  master_batches=[]
  master_register_error=""
- if master_register.configured():
+ if show_master_batches and master_register.configured():
   try:master_batches=master_register_batches()
   except Exception as exc:
    app.logger.exception("Master register status could not be loaded")
@@ -8850,8 +8906,8 @@ def admin_data_files():
   message=session.pop("data_files_message",None),error=session.pop("data_files_error",None),
   persistent=bool(DATA_UPLOAD_DIR),voter_verification_base_url=VOTER_VERIFICATION_BASE_URL,
   candidate_portal_base_url=CANDIDATE_PORTAL_BASE_URL,
-  closed_streams=closed_streams,closed_streams_error=closed_streams_error,
-  master_register_configured=master_register.configured(),master_batches=master_batches,
+  show_closed_streams=show_closed_streams,closed_streams=closed_streams,closed_streams_error=closed_streams_error,
+  master_register_configured=master_register.configured(),show_master_batches=show_master_batches,master_batches=master_batches,
   master_register_error=master_register_error,master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
   phone_backfill_state=dict(_PHONE_BACKFILL_STATE)
  )
@@ -10172,23 +10228,24 @@ def report_repository_category(election):
  if not DATABASE_URL:return Response('Repository unavailable',status=503)
  filters={k:(request.args.get(k,'') or '').strip() for k in ('county','constituency','ward','poll_station','stream')}
  filters['party_code']=requested_report_party()
+ history=request.args.get('view')=='history'
  try: page=max(1,int(request.args.get('page','1')))
  except Exception: page=1
  per_page=50
  error=''; rows=[]; total=0; pages=1; filter_sets={'counties':[],'constituencies':[],'wards':[],'stations':[],'streams':[]}
  try:
   init_repository_db()
-  rows,total=repository_category_rows(election,filters,page,per_page)
+  rows,total=repository_category_rows(election,filters,page,per_page,history=history)
   pages=max(1,(total+per_page-1)//per_page)
   if page>pages:
-   page=pages; rows,total=repository_category_rows(election,filters,page,per_page)
+   page=pages; rows,total=repository_category_rows(election,filters,page,per_page,history=history)
   filter_sets=repository_filter_sets(election,filters)
  except Exception:
   app.logger.exception('Report repository category could not be loaded: %s',election)
   error='The report database is temporarily unavailable. Please retry shortly or check the Render database connection.'
  report_tabs=[('governor','Gubernatorial'),('senator','Senatorial'),('woman_rep','Women Rep'),('mna','MNA'),('mca','MCA')]
- resp=app.make_response(render_template('report_repository_category.html',election=election,title=allowed[election]+' Reports',report_tabs=report_tabs,rows=rows,total=total,page=page,pages=pages,per_page=per_page,filters=filters,counties=filter_sets['counties'],constituencies=filter_sets['constituencies'],wards=filter_sets['wards'],stations=filter_sets['stations'],streams=filter_sets['streams'],is_admin=repository_admin_logged_in(),error=error))
- resp.headers['Cache-Control']='private, max-age=10'
+ resp=app.make_response(render_template('report_repository_category.html',election=election,history=history,title=allowed[election]+' Reports',report_tabs=report_tabs,rows=rows,total=total,page=page,pages=pages,per_page=per_page,filters=filters,counties=filter_sets['counties'],constituencies=filter_sets['constituencies'],wards=filter_sets['wards'],stations=filter_sets['stations'],streams=filter_sets['streams'],is_admin=repository_admin_logged_in(),error=error))
+ resp.headers['Cache-Control']='private, no-store'
  return resp
 
 @app.post("/report-repository/delete/<int:report_id>")
@@ -10199,9 +10256,9 @@ def repository_delete(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT id,election,filename FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT id,election,filename FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
    if not r:return Response('Report not found',status=404)
-   cur.execute('DELETE FROM simulation_pdf_reports WHERE id=%s',(report_id,))
+   cur.execute("UPDATE simulation_pdf_reports SET withdrawn=TRUE,pdf_data=decode('', 'hex') WHERE id=%s",(report_id,))
   conn.commit()
  invalidate_repository_cache()
  election=(r.get('election') or '').strip()
@@ -10217,7 +10274,7 @@ def repository_pdf(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
  if not r:return Response('Report not found',status=404)
  data=bytes(r['pdf_data'])
  resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'inline; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, max-age=3600'})
@@ -10231,7 +10288,7 @@ def repository_download(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s',(report_id,)); r=cur.fetchone()
+   cur.execute('SELECT filename,pdf_data FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn',(report_id,)); r=cur.fetchone()
  if not r:return Response('Report not found',status=404)
  data=bytes(r['pdf_data'])
  resp=Response(data,mimetype='application/pdf',headers={'Content-Disposition':f'attachment; filename="{r["filename"]}"','Content-Length':str(len(data)),'Cache-Control':'private, max-age=3600'})
@@ -10248,7 +10305,7 @@ def repository_email(report_id):
  with repository_db() as conn:
   with conn.cursor() as cur:
    cur.execute("""SELECT filename,pdf_data,party_code,election,election_title,county,constituency,ward,poll_station,stream
-                  FROM simulation_pdf_reports WHERE id=%s""",(report_id,))
+                  FROM simulation_pdf_reports WHERE id=%s AND NOT withdrawn""",(report_id,))
    row=cur.fetchone()
  if not row:return jsonify({"ok":False,"error":"Report not found."}),404
  area=" / ".join(str(row.get(key) or "") for key in ("county","constituency","ward","poll_station","stream"))
@@ -10529,7 +10586,8 @@ def email_tally():
      cur.execute("""SELECT filename,pdf_data FROM simulation_pdf_reports
                     WHERE party_code=%s AND format_version=%s AND session_date=%s AND election=%s
                       AND county=%s AND constituency=%s AND ward=%s AND poll_station=%s AND stream=%s
-                    ORDER BY deposited_at DESC,id DESC LIMIT 1""",
+                      AND NOT withdrawn
+                    ORDER BY NULLIF(closed_at,'')::timestamptz DESC NULLS LAST,id DESC LIMIT 1""",
                  (active_report_party_code(),TALLY_REPORT_FORMAT_VERSION,ref.get('session_date',today_iso()),
                   election,ref.get('county',''),ref.get('constituency',''),ref.get('ward',''),station,stream))
      stored=cur.fetchone()
@@ -10739,10 +10797,6 @@ def run_electronic_stream_closer():
 if DATABASE_URL:
  threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
 
-
-# Begin warming database + Kobo voter tallies as soon as each Render worker is
-# ready. This work no longer sits on the critical path of a dashboard request.
-refresh_registered_tallies_background(load_saved=True)
 
 from terminal_licensing import register_terminal_licensing
 register_terminal_licensing(app, central_control_db, terminal_assignment_rows, repository_admin_logged_in, {
