@@ -90,7 +90,7 @@ SMTP_FROM_EMAIL=os.getenv("SMTP_FROM_EMAIL",SMTP_USERNAME).strip()
 SMTP_FROM_NAME=os.getenv("SMTP_FROM_NAME","ODM Training Tally Reports").strip()
 SMTP_USE_TLS=os.getenv("SMTP_USE_TLS","true").strip().lower() not in ("0","false","no")
 SMTP_USE_SSL=os.getenv("SMTP_USE_SSL","false").strip().lower() in ("1","true","yes")
-TALLY_REPORT_FORMAT_VERSION="V23.223-branded-photos"
+TALLY_REPORT_FORMAT_VERSION="V23.223-cumulative-reclose"
 
 ELECTIONS=[
  ("governor","Governor",6),("senator","Senator",6),
@@ -1790,7 +1790,7 @@ def mark_global_stream_closed(lock_data, owner_token):
  if not lock_data or not owner_token or not DATABASE_URL:
   return False
  now=kenya_now().isoformat(timespec="seconds")
- init_terminal_lock_db()
+ init_terminal_lock_db();init_dashboard_db();init_repository_db()
  with central_control_db() as conn:
   with conn.cursor() as cur:
    cur.execute("""
@@ -1810,7 +1810,11 @@ def mark_global_stream_closed(lock_data, owner_token):
      existing and existing.get("closed_at")
      and hmac.compare_digest(existing.get("owner_token_hash","") or "",token_hash(owner_token))
     )
+   if ok and lock_data.get("voting_method")=="electronic":
+    store_electronic_certification(cur,lock_data)
   conn.commit()
+ if ok:
+  invalidate_registered_dashboard_payloads()
  return ok
 
 def admin_reopen_global_stream(lock_data):
@@ -1884,9 +1888,6 @@ def delete_repository_reports_for_stream(session_date,poll_station,stream):
     WHERE session_date=%s AND poll_station=%s AND stream=%s""",
     (session_date,poll_station,stream))
    cur.execute("""DELETE FROM simulation_paper_tally_submissions
-    WHERE session_date=%s AND poll_station=%s AND stream=%s""",
-    (session_date,poll_station,stream))
-   cur.execute("""DELETE FROM simulation_certified_stream_tallies
     WHERE session_date=%s AND poll_station=%s AND stream=%s""",
     (session_date,poll_station,stream))
   conn.commit()
@@ -3225,6 +3226,51 @@ def authoritative_precast_voter_count(ref,before_opened_at=None):
    status_row=cur.fetchone();status_count=int((status_row or {}).get("voters") or 0)
  return max(event_count,status_count)
 
+def cumulative_electronic_tally(cur,ref):
+ """Reconcile a stream's durable ballots with the last available certification."""
+ key=(ref["session_date"],ref["poll_station"],ref["stream"],ref.get("county") or "",
+      ref.get("constituency") or "",ref.get("ward") or "")
+ cur.execute("""WITH baseline AS (
+   SELECT DISTINCT ON (LOWER(election),candidate_id)
+          LOWER(election) AS election,candidate_id,candidate_name,votes,certified_at::timestamptz AS certified_at
+   FROM simulation_certified_stream_tallies t
+   WHERE session_date<=%s AND poll_station=%s AND stream=%s
+     AND county=%s AND constituency=%s AND ward=%s AND candidate_id<>'__SKIP__'
+     AND NOT EXISTS (
+       SELECT 1 FROM simulation_paper_tally_submissions p
+       WHERE p.session_date=t.session_date AND p.poll_station=t.poll_station AND p.stream=t.stream
+         AND p.county=t.county AND p.constituency=t.constituency AND p.ward=t.ward)
+   ORDER BY LOWER(election),candidate_id,session_date DESC,certified_at::timestamptz DESC
+  ), events AS (
+   SELECT LOWER(e.election) AS election,e.candidate_id,MAX(e.candidate_name) AS candidate_name,
+          COUNT(*) AS total,COUNT(*) FILTER (WHERE e.recorded_at::timestamptz>b.certified_at) AS newer
+   FROM simulation_dashboard_vote_events e LEFT JOIN baseline b
+     ON b.election=LOWER(e.election) AND b.candidate_id=e.candidate_id
+   WHERE e.session_date<=%s AND e.poll_station=%s AND e.stream=%s
+     AND e.county=%s AND e.constituency=%s AND e.ward=%s AND e.candidate_id<>'__SKIP__'
+   GROUP BY LOWER(e.election),e.candidate_id
+  )
+  SELECT election,0 AS candidate,candidate_id,COALESCE(e.candidate_name,b.candidate_name) AS candidate_name,
+         GREATEST(COALESCE(e.total,0),COALESCE(b.votes,0)+COALESCE(e.newer,0)) AS votes
+  FROM events e FULL JOIN baseline b USING(election,candidate_id)
+  ORDER BY election,candidate_id""",(*key,*key))
+ return cur.fetchall()
+
+
+def store_electronic_certification(cur,ref):
+ rows=cumulative_electronic_tally(cur,ref)
+ key=(ref["session_date"],ref.get("county") or "",ref.get("constituency") or "",ref.get("ward") or "",
+      ref["poll_station"],ref["stream"])
+ for row in rows:
+  cur.execute("""INSERT INTO simulation_certified_stream_tallies
+    (session_date,county,constituency,ward,poll_station,stream,election,candidate_id,candidate_name,votes,certified_at)
+    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+           to_char(clock_timestamp() AT TIME ZONE 'Africa/Nairobi', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+03:00')
+    ON CONFLICT(session_date,election,county,constituency,ward,poll_station,stream,candidate_id)
+    DO UPDATE SET votes=EXCLUDED.votes,candidate_name=EXCLUDED.candidate_name,certified_at=EXCLUDED.certified_at""",
+    (*key,row["election"],row["candidate_id"],row["candidate_name"],row["votes"]))
+
+
 def central_stream_tally_rows(ref):
  """Recover a stream tally from central events or its last certified close."""
  if not DATABASE_URL or not ref:
@@ -3246,6 +3292,13 @@ def central_stream_tally_rows(ref):
  init_dashboard_db();init_repository_db()
  with central_control_db() as conn:
   with conn.cursor() as cur:
+   if ref.get("voting_method")=="electronic":
+    vote_rows=cumulative_electronic_tally(cur,dict(ref,session_date=requested_date))
+    participation={}
+    for row in vote_rows:
+     participation[row["election"]]=participation.get(row["election"],0)+int(row["votes"])
+    return vote_rows,[{"election":e,"poll_station":station,"stream":stream,"participation":n}
+                      for e,n in participation.items()]
    # Always define the legacy fallback. When the exact session-date query
    # succeeds this fallback is intentionally skipped; older code then tried
    # to read an undefined variable and /stream/paper-tally returned HTTP 500.
@@ -3857,7 +3910,7 @@ def close_stream():
 
  owner=request.cookies.get(TERMINAL_OWNER_COOKIE,"")
  try:
-  centrally_closed=mark_global_stream_closed(lock,owner)
+  centrally_closed=mark_global_stream_closed(dict(lock,voting_method=agent["voting_method"]),owner)
  except Exception as exc:
   app.logger.warning("Central stream close confirmation failed for %s / %s: %s",ps,st,exc)
   return render_template(
@@ -4654,12 +4707,13 @@ def _certified_dashboard_snapshot(election):
                     GROUP BY t.session_date,s.election,t.county,t.constituency,t.ward,t.poll_station,
                              t.stream,t.candidate_id
                    ), source_votes AS (
-                    SELECT e.session_date,e.county,e.constituency,e.ward,e.poll_station,e.stream,e.candidate_id,
+                    SELECT s.session_date,e.county,e.constituency,e.ward,e.poll_station,e.stream,e.candidate_id,
                            COUNT(*) AS electronic_votes,0 AS paper_votes
                     FROM simulation_dashboard_vote_events e
-                    JOIN latest_streams s USING (session_date,county,constituency,ward,poll_station,stream)
+                    JOIN latest_streams s ON e.session_date<=s.session_date AND e.county=s.county
+                      AND e.constituency=s.constituency AND e.ward=s.ward AND e.poll_station=s.poll_station AND e.stream=s.stream
                     WHERE LOWER(e.election)=ANY(%s)
-                    GROUP BY e.session_date,e.county,e.constituency,e.ward,e.poll_station,e.stream,e.candidate_id
+                    GROUP BY s.session_date,e.county,e.constituency,e.ward,e.poll_station,e.stream,e.candidate_id
                     UNION ALL
                     SELECT p.session_date,p.county,p.constituency,p.ward,p.poll_station,p.stream,p.candidate_id,
                            0 AS electronic_votes,SUM(p.paper_votes) AS paper_votes
@@ -5819,34 +5873,27 @@ def complete():
  return render_template("complete.html",geo=geo,terminal_lock=lock,stream_row=stream_row)
 
 def tallies_available():
- lock=terminal_lock()
- if lock:
-  row=stream_session(lock.get("poll_station",""),lock.get("stream",""),lock.get("session_date"))
-  if electronic_cutoff_reached(lock.get("session_date")) and (not row or not row["closed_at"]):
-   try:
-    row,_=sync_local_stream_session(lock)
-   except Exception:
-    app.logger.warning("Closed stream status could not be recovered",exc_info=True)
-  if row and row["closed_at"]:
-   enriched=dict(lock)
-   if not enriched.get("voting_method") and DATABASE_URL and electronic_cutoff_reached(lock.get("session_date")):
-    central=global_lock_row(lock["session_date"],lock["poll_station"],lock["stream"])
-    if central and central.get("voting_method"):
-     enriched["voting_method"]=central["voting_method"]
-   for key in ("county","constituency","ward","poll_station","stream","session_date"):
-    if not enriched.get(key):enriched[key]=row[key] or ""
-   return True,enriched,row
-
- closed_ref=closed_stream_cookie()
- if closed_ref:
-  row=stream_session(closed_ref.get("poll_station",""),closed_ref.get("stream",""),closed_ref.get("session_date"))
-  if row and row["closed_at"]:
-   enriched=dict(closed_ref)
-   for key in ("county","constituency","ward","poll_station","stream","session_date"):
-    if not enriched.get(key):enriched[key]=row[key] or ""
-   return True,enriched,row
-
- return False,lock,None
+ # The signed device/session references survive Render worker restarts.
+ for ref in (terminal_lock(),closed_stream_cookie()):
+  if not ref:
+   continue
+  try:
+   central=global_lock_row(ref["session_date"],ref["poll_station"],ref["stream"])
+  except Exception:
+   app.logger.warning("Could not confirm central stream closure",exc_info=True)
+   continue
+  if not central or not central.get("closed_at"):
+   continue
+  enriched=dict(ref)
+  for key in ("county","constituency","ward","poll_station","stream","session_date"):
+   enriched[key]=central.get(key) or ref.get(key) or ""
+  agent=current_agent_access() or {}
+  same_stream=all(norm_key(agent.get(key))==norm_key(enriched.get(key))
+                  for key in ("poll_station","stream","county","constituency","ward"))
+  enriched["voting_method"]=central.get("voting_method") or ref.get("voting_method") or (
+      agent.get("voting_method") if same_stream else None)
+  return True,enriched,central
+ return False,terminal_lock(),None
 
 @app.get("/tallies")
 def tallies():
@@ -5868,6 +5915,21 @@ def tallies():
   return render_template("paper_tally_unavailable.html",ref=lock),503
  if not paper_ready:
   return redirect(url_for("paper_tally"))
+ if voting_method=="electronic":
+  lock["voting_method"]="electronic"
+  try:
+   with central_control_db() as conn, conn.cursor() as cur:
+    cur.execute("""SELECT closed_at FROM simulation_terminal_locks
+                   WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",
+                (lock["session_date"],lock["poll_station"],lock["stream"]))
+    latest=cur.fetchone()
+    if not latest or latest["closed_at"]!=row["closed_at"]:
+     return redirect(url_for("stream_control"))
+    store_electronic_certification(cur,lock)
+   invalidate_registered_dashboard_payloads()
+  except Exception:
+   app.logger.exception("Could not refresh electronic stream certification")
+   return Response("The central electronic totals could not be confirmed. Refresh to retry.",status=503)
  paper_submission=paper_tally_submission(lock) or {}
  paper_category_totals=paper_submission.get("category_totals") if hasattr(paper_submission,"get") else {}
  if isinstance(paper_category_totals,str):
@@ -5912,7 +5974,7 @@ def tallies():
  # restarted and the terminal's local SQLite copy contains no fresh votes.
  try:
   central_vote_rows,central_geo_rows=central_stream_tally_rows(report_ref)
-  if central_vote_rows or voting_method=="paper":
+  if central_vote_rows or voting_method in STATION_VOTING_METHODS:
    vote_rows=central_vote_rows
    geo_rows=central_geo_rows
  except MixedVotingMethods:
@@ -5921,6 +5983,8 @@ def tallies():
   if voting_method=="paper":
    app.logger.warning("Paper tally recovery failed: %s",exc)
    return render_template("paper_tally_unavailable.html",ref=report_ref),503
+  if voting_method=="electronic":
+   return Response("The central electronic totals could not be loaded. Refresh to retry.",status=503)
   app.logger.warning("Central tally recovery failed; using local stream rows: %s",exc)
 
  vote_map={}
@@ -6049,7 +6113,7 @@ def tallies():
    "streams":stream_summary,"stations":station_summary})
 
  populate_report_agents(dict(report_ref,poll_station_code=report_station_code),(candidate for section in tally_sections for candidate in section["candidates"]))
- return render_template("tallies.html",sections=tally_sections),200,{"Cache-Control":"private, no-store"}
+ return render_template("tallies.html",sections=tally_sections,report_closed_at=row["closed_at"]),200,{"Cache-Control":"private, no-store"}
 
 
 def _pdf_plain_html(value):
@@ -6431,8 +6495,12 @@ def deposit_report():
  data=request.get_json(silent=True) or {}; election=str(data.get("election","")).strip().lower(); report_html=str(data.get("report_html","")).strip()
  allowed={k:t for k,t,_ in ELECTIONS}
  if election not in allowed or not report_html:return jsonify({"ok":False,"error":"Invalid report."}),400
+ if data.get("closed_at")!=row["closed_at"]:
+  return jsonify(ok=False,error="This report is from a different closing. Refresh the tally page before saving."),409
  try:
-  _method,ready=closed_report_readiness(ref)
+  method,ready=closed_report_readiness(ref)
+  if method:
+   ref["voting_method"]=method
   if not ready:
    return jsonify({
     "ok":False,"paper_tally_required":True,
@@ -6464,7 +6532,8 @@ def deposit_report():
  now=kenya_now().isoformat(timespec='seconds')
  try:
   init_repository_db()
-  certify_stream_tally(ref,election)
+  if method!="electronic":
+   certify_stream_tally(ref,election)
  except MixedVotingMethods as exc:
   return jsonify(ok=False,error=str(exc)),409
  except Exception:
@@ -6475,14 +6544,14 @@ def deposit_report():
  try:
   with repository_db() as conn:
    with conn.cursor() as cur:
-    cur.execute("""SELECT id, filename, format_version FROM simulation_pdf_reports
+    cur.execute("""SELECT id, filename, format_version, closed_at FROM simulation_pdf_reports
                    WHERE party_code=%s AND session_date=%s AND election=%s AND county=%s AND constituency=%s
                      AND ward=%s AND poll_station=%s AND stream=%s
                    LIMIT 1""",
                 (party_code,ref.get('session_date',today_iso()),election,ref.get('county',''),ref.get('constituency',''),
                  ref.get('ward',''),ref.get('poll_station',''),ref.get('stream','')))
     existing=cur.fetchone()
-  if existing and str(existing.get('format_version') or '')==TALLY_REPORT_FORMAT_VERSION:
+  if existing and existing.get('format_version')==TALLY_REPORT_FORMAT_VERSION and existing.get('closed_at')==row['closed_at']:
    return jsonify({"ok":True,"filename":existing.get('filename') or filename,"already_exists":True})
  except Exception:
   app.logger.exception("Could not read the closed-stream report repository")
@@ -6495,6 +6564,12 @@ def deposit_report():
  try:
   with repository_db() as conn:
    with conn.cursor() as cur:
+    cur.execute("""SELECT closed_at FROM simulation_terminal_locks
+                   WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",
+                (ref["session_date"],ref["poll_station"],ref["stream"]))
+    latest=cur.fetchone()
+    if not latest or latest["closed_at"]!=row["closed_at"]:
+     return jsonify(ok=False,error="The stream was reopened. Refresh the tally page after it closes again."),409
     cur.execute("""INSERT INTO simulation_pdf_reports(party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename,pdf_data,format_version)
      VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
      ON CONFLICT(party_code,session_date,election,county,constituency,ward,poll_station,stream) DO UPDATE SET election_title=EXCLUDED.election_title,closed_at=EXCLUDED.closed_at,deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,pdf_data=EXCLUDED.pdf_data,format_version=EXCLUDED.format_version""",
@@ -10527,26 +10602,10 @@ def close_due_electronic_streams():
     )
     UPDATE simulation_terminal_locks l SET closed_at=d.cutoff,voting_method='electronic'
     FROM due d WHERE l.session_date=d.session_date AND l.poll_station=d.poll_station AND l.stream=d.stream
-    RETURNING l.session_date,l.poll_station,l.stream,l.closed_at""")
+    RETURNING l.session_date,l.poll_station,l.stream,l.closed_at,l.county,l.constituency,l.ward""")
    closed=cur.fetchall()
-   if closed:
-    # A fresh statement snapshot includes every ballot committed before the
-    # stream rows were locked, even if a cast completed during the UPDATE.
-    cur.execute("""WITH closed AS (
-     SELECT * FROM jsonb_to_recordset(%s::jsonb)
-       AS c(session_date TEXT,poll_station TEXT,stream TEXT,closed_at TEXT)
-    )
-    INSERT INTO simulation_certified_stream_tallies
-      (session_date,election,county,constituency,ward,poll_station,stream,candidate_id,candidate_name,votes,certified_at)
-    SELECT e.session_date,LOWER(e.election),COALESCE(e.county,''),COALESCE(e.constituency,''),COALESCE(e.ward,''),
-           e.poll_station,e.stream,e.candidate_id,MAX(e.candidate_name),COUNT(*),c.closed_at
-    FROM simulation_dashboard_vote_events e JOIN closed c USING (session_date,poll_station,stream)
-    WHERE e.candidate_id <> '__SKIP__'
-    GROUP BY e.session_date,LOWER(e.election),COALESCE(e.county,''),COALESCE(e.constituency,''),COALESCE(e.ward,''),
-             e.poll_station,e.stream,e.candidate_id,c.closed_at
-    ON CONFLICT(session_date,election,county,constituency,ward,poll_station,stream,candidate_id)
-    DO UPDATE SET votes=EXCLUDED.votes,candidate_name=EXCLUDED.candidate_name,certified_at=EXCLUDED.certified_at""",
-                (json.dumps(closed),))
+   for ref in closed:
+    store_electronic_certification(cur,ref)
    count=len(closed)
   conn.commit()
  if count:

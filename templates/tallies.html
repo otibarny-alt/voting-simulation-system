@@ -6,7 +6,7 @@
  <img src="/static/odm_screen_header.png" alt="Orange Democratic Movement" class="odm-screen-header-image">
 </div>
 
-<div id="repository-sync" class="card" style="border:2px solid #ef7d00">
+<div id="repository-sync" data-closed-at="{{ report_closed_at }}" class="card" style="border:2px solid #ef7d00">
  <h2 style="margin-top:0">Saving Closed-Stream Reports</h2>
  <p id="repository-sync-message">Preparing all five nomination-category reports for the Central PDF Repository. Keep this page open until saving is complete.</p>
  <div id="repository-sync-progress" role="status" aria-live="polite"><b>Starting…</b></div>
@@ -291,7 +291,7 @@ async function depositOneClosedReport(section, attempt=1){
   try{
     const response=await fetch('/report-repository/deposit',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({election:election,report_html:clone.outerHTML})
+      body:JSON.stringify({election, report_html:clone.outerHTML, closed_at:document.getElementById("repository-sync").dataset.closedAt})
     });
     let result={};
     try{ result=await response.json(); }catch(_e){}
