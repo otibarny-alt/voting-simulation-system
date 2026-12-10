@@ -385,7 +385,7 @@ def stream_control_access_required(fn):
 
 @app.context_processor
 def inject_voting_agent_access():
- return {"agent_access":current_agent_access(),"party_brand":active_party_brand()}
+ return {"agent_access":current_agent_access(),"party_brand":dict(_PARTY_BRAND_CACHE["value"])}
 
 
 def managed_data_file(configured_name):
@@ -448,8 +448,8 @@ def active_brand_asset_path(party_code=None, *, report=False):
  return os.path.join(app.root_path,"static",filename)
 
 
-def active_brand_header_url():
- brand=active_party_brand()
+def active_brand_header_url(brand=None):
+ brand=brand or active_party_brand()
  version=brand.get("asset_version") or brand["code"]
  return url_for("party_brand_asset",kind="header",v=version)
 
@@ -468,7 +468,7 @@ def party_branding_api():
 @app.get("/membership-voter-lookup-banner-v23-210.png")
 def membership_voter_lookup_banner_v23_210():
  """Serve the ODM banner or the universal UDA banner for the active party."""
- brand=active_party_brand()
+ brand=_PARTY_BRAND_CACHE["value"]
  filename=brand["header_file"] if brand["code"]=="UDA" else "orange_voting_banner_v23_210.png"
  path=os.path.join(app.root_path,"static",filename)
  if not os.path.isfile(path):return Response("Page banner is unavailable.",status=404,mimetype="text/plain")
@@ -481,7 +481,7 @@ def membership_voter_lookup_banner_v23_210():
 @app.get("/voter-lookup-banner-v23-212.png")
 def voter_lookup_banner_v23_212():
  """Serve the ODM banner or the universal UDA banner for the active party."""
- brand=active_party_brand()
+ brand=_PARTY_BRAND_CACHE["value"]
  filename=brand["header_file"] if brand["code"]=="UDA" else "voter_lookup_verification_banner_v23_212.png"
  path=os.path.join(app.root_path,"static",filename)
  if not os.path.isfile(path):return Response("Voter lookup banner is unavailable.",status=404,mimetype="text/plain")
@@ -502,9 +502,9 @@ def system_unavailable_v23_213():
 @app.get("/service-worker-v23-213.js")
 def service_worker_v23_213():
  """Replace upstream 502/503/504 navigation responses with a cached recovery UI."""
- script=r'''const CACHE="odm-terminal-fallback-v23-213";
+ script=r'''const CACHE="odm-terminal-fallback-v23-213-fast";
 const FALLBACK="/system-unavailable-v23-213";
-const PRECACHE=[FALLBACK,"/voter-lookup-banner-v23-212.png"];
+const PRECACHE=[FALLBACK];
 self.addEventListener("install",event=>{
  event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(PRECACHE)).then(()=>self.skipWaiting()));
 });
@@ -515,10 +515,12 @@ self.addEventListener("fetch",event=>{
  const request=event.request;
  if(request.method!=="GET"||request.mode!=="navigate")return;
  event.respondWith((async()=>{
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),12000);
   try{
-   const response=await fetch(request);
+   const response=await fetch(request,{signal:controller.signal});
    if(![502,503,504].includes(response.status))return response;
-  }catch(error){}
+  }catch(error){}finally{clearTimeout(timer);}
   return (await caches.match(FALLBACK))||new Response("Service temporarily unavailable. Please retry.",{status:503,headers:{"Content-Type":"text/plain; charset=utf-8"}});
  })());
 });'''
@@ -526,6 +528,11 @@ self.addEventListener("fetch",event=>{
  response.headers["Cache-Control"]="no-cache, no-store, must-revalidate"
  response.headers["Service-Worker-Allowed"]="/"
  return response
+
+
+@app.get("/healthz")
+def web_health():
+ return Response("ok",mimetype="text/plain",headers={"Cache-Control":"no-store"})
 
 
 @app.get("/main-navigation-dashboard")
@@ -541,7 +548,7 @@ def main_navigation_dashboard():
 @app.get("/party-brand/asset/<kind>")
 def party_brand_asset(kind):
  if kind not in {"header","screen","report","pdf"}:return Response("Not found",status=404)
- return send_file(active_brand_asset_path(report=kind=="report"),max_age=60,conditional=True)
+ return send_file(active_brand_asset_path(_PARTY_BRAND_CACHE["value"]["code"],report=kind=="report"),max_age=60,conditional=True)
 
 
 @app.route("/admin/party-branding",methods=["GET","POST"])
@@ -584,8 +591,10 @@ def apply_party_branding_to_html(response):
  """Apply branding even to legacy templates while preserving field/API names."""
  ctype=str(response.headers.get("Content-Type") or "").lower()
  if response.direct_passthrough or "text/html" not in ctype:return response
+ if response.status_code>=300 or request.endpoint=="system_unavailable_v23_213":return response
  try:
-  brand=active_party_brand()
+  brand=dict(_PARTY_BRAND_CACHE["value"])
+  header_url=active_brand_header_url(brand)
   html=response.get_data(as_text=True)
   # These two legacy, cache-busting image routes intentionally retain their
   # distinct ODM artwork while ODM is selected.  Under UDA they must both use
@@ -593,12 +602,12 @@ def apply_party_branding_to_html(response):
   if brand["code"]=="UDA":
    for old in ("/membership-voter-lookup-banner-v23-210.png",
                "/voter-lookup-banner-v23-212.png"):
-    html=re.sub(re.escape(old)+r"(?:\?[^\"']*)?",active_brand_header_url(),html)
+    html=re.sub(re.escape(old)+r"(?:\?[^\"']*)?",header_url,html)
   for old in ("/static/odm_screen_header.png","/static/odm_report_header.png","/static/odm_pdf_header.jpg",
               "/static/voter_verification_logo.jpeg","/static/voter_verification_logo.jpg","/static/voter_verification_logo.png"):
-   html=html.replace(old,active_brand_header_url())
+   html=html.replace(old,header_url)
   html=re.sub(r'''(?i)(?:https?://[^"']+)?/static/[^"']*(?:odm|voter_verification_logo)[^"']*\.(?:png|jpe?g)(?:\?[^"']*)?''',
-              active_brand_header_url(),html)
+              header_url,html)
   # Text-node replacement avoids renaming stable form fields such as
   # odm_membership_no, which remain part of the database/API contract.
   # Visible wording is party-neutral. Stable database/API names and saved
@@ -10325,6 +10334,7 @@ def add_history_report_cover(report):
 def upgrade_one_history_report(retry_after):
  init_repository_db()
  with repository_db() as conn, conn.cursor() as cur:
+  cur.execute("SET LOCAL statement_timeout = '2s'")
   cur.execute("""SELECT reports.id,reports.party_code,reports.election,reports.election_title,
                         reports.county,reports.constituency,reports.ward,reports.poll_station,
                         reports.stream,reports.closed_at,reports.deposited_at,reports.format_version,
@@ -10342,6 +10352,8 @@ def upgrade_one_history_report(retry_after):
  try:
   pdf=add_history_report_cover(report)
   with repository_db() as conn, conn.cursor() as cur:
+   cur.execute("SET LOCAL lock_timeout = '500ms'")
+   cur.execute("SET LOCAL statement_timeout = '2s'")
    cur.execute("""UPDATE simulation_pdf_reports SET pdf_data=%s,format_version=%s
                   WHERE id=%s AND NOT withdrawn AND format_version=%s AND deposited_at=%s""",
                (psycopg.Binary(pdf),_HISTORY_COVER_VERSION,report["id"],
@@ -10354,7 +10366,7 @@ def upgrade_one_history_report(retry_after):
 def run_history_report_cover_backfill():
  """Process one archived PDF at a time, outside request threads."""
  retry_after={}
- time.sleep(20)
+ time.sleep(45)
  while True:
   retry_after={key:deadline for key,deadline in retry_after.items() if deadline>time.monotonic()}
   try:
@@ -10362,7 +10374,7 @@ def run_history_report_cover_backfill():
   except Exception:
    app.logger.exception("Archived closing report cover backfill will retry")
    updated=False
-  time.sleep(15 if updated else 120)
+  time.sleep(45 if updated else 120)
 
 
 @app.get("/report-repository/pdf/<int:report_id>")
@@ -10894,7 +10906,14 @@ def run_electronic_stream_closer():
   time.sleep(10)
 
 
+def refresh_presentation_brand():
+ while True:
+  active_party_brand()
+  time.sleep(10)
+
+
 if DATABASE_URL:
+ threading.Thread(target=refresh_presentation_brand,name="presentation-brand-refresh",daemon=True).start()
  threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
  threading.Thread(target=run_history_report_cover_backfill,name="history-report-cover",daemon=True).start()
 
