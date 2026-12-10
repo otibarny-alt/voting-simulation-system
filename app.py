@@ -1,5 +1,5 @@
 # V23.93: protected full clean-test reset across voting and candidate services.
-import os, sqlite3, csv, json, re, hmac, secrets, hashlib, smtplib, threading, time, shutil, tempfile, copy, gc, uuid
+import os, sys, sqlite3, csv, json, re, hmac, secrets, hashlib, smtplib, threading, time, shutil, tempfile, copy, gc, uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import psycopg
@@ -6550,13 +6550,19 @@ def repository_category_rows(election,filters,page=1,per_page=50,history=False):
  base=' AND '.join(where)
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_pdf_report_versions WHERE {base}",params)
-   total=int(cur.fetchone()['n'])
-   cur.execute(f"""SELECT id,party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename
+   cur.execute(f"""WITH matches AS MATERIALIZED (
+    SELECT id,party_code,session_date,election,election_title,county,constituency,ward,
+           poll_station,stream,closed_at,deposited_at,filename
     FROM simulation_pdf_report_versions WHERE {base}
-    ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
-   rows=cur.fetchall()
- return rows,total
+   ), page_rows AS (
+    SELECT * FROM matches ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s
+   )
+   SELECT (SELECT COUNT(*) FROM matches) AS total,
+          (SELECT jsonb_agg(page_rows ORDER BY deposited_at DESC,id DESC) FROM page_rows) AS rows
+   """,params+[per_page,offset])
+   data=cur.fetchone()
+ return data["rows"] or [],data["total"]
+
 
 def certify_stream_tally(ref,election):
  """Persist the anonymous machine-readable tally represented by a stream PDF."""
@@ -10049,45 +10055,52 @@ def report_repository():
  return resp
 
 def opening_repository_data(filters,page=1,per_page=50,history=False):
- """Return paginated opening certificates and cascading filter choices."""
+ """Read report rows, count and filter options in one database round trip."""
  init_repository_db()
  party_code=requested_report_party(filters.get("party_code"))
- version_condition="version_rank>1" if history else "version_rank=1"
- where=[version_condition,"NOT withdrawn"];params=[]
- if party_code!="ALL":
-  where.append("party_code=%s");params.append(party_code)
- for key in ("county","constituency","ward","poll_station","stream"):
-  value=(filters.get(key) or "").strip()
-  if value:
-   where.append(f"{key}=%s");params.append(value)
- base=" WHERE "+" AND ".join(where)
- offset=(page-1)*per_page
- choices={"counties":[],"constituencies":[],"wards":[],"stations":[],"streams":[]}
- specs=[("counties","county",()),("constituencies","constituency",("county",)),
-        ("wards","ward",("county","constituency")),
-        ("stations","poll_station",("county","constituency","ward")),
-        ("streams","stream",("county","constituency","ward","poll_station"))]
- with repository_db() as conn:
-  with conn.cursor() as cur:
-   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_opening_pdf_report_versions{base}",params)
-   total=int(cur.fetchone()["n"] or 0)
-   cur.execute(f"""SELECT id,party_code,session_date,county,constituency,ward,poll_station,stream,
-                    opened_at,deposited_at,filename
-                   FROM simulation_opening_pdf_report_versions{base}
-                   ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
-   rows=cur.fetchall()
-   for output,column,parents in specs:
-    choice_where=[version_condition,"NOT withdrawn"];choice_params=[]
-    if party_code!="ALL":
-     choice_where.append("party_code=%s");choice_params.append(party_code)
-    for parent in parents:
-     value=(filters.get(parent) or "").strip()
-     if value:
-      choice_where.append(f"{parent}=%s");choice_params.append(value)
-    clause=" WHERE "+" AND ".join(choice_where)+" AND "
-    cur.execute(f"SELECT DISTINCT {column} AS value FROM simulation_opening_pdf_report_versions{clause}COALESCE({column},'')<>'' ORDER BY {column}",choice_params)
-    choices[output]=[item["value"] for item in cur.fetchall()]
- return rows,total,choices
+ rank_condition="version_rank>1" if history else "version_rank=1"
+ keys=("county","constituency","ward","poll_station","stream")
+ area={key:(filters.get(key) or "").strip() for key in keys}
+ party_condition="" if party_code=="ALL" else "AND party_code=%(party)s"
+ params={**area,"party":party_code,"limit":per_page,"offset":(page-1)*per_page}
+ with repository_db() as conn, conn.cursor() as cur:
+  cur.execute(f"""
+   WITH reports AS MATERIALIZED (
+    SELECT id,party_code,session_date,county,constituency,ward,poll_station,stream,
+           opened_at,deposited_at,filename
+    FROM simulation_opening_pdf_report_versions
+    WHERE {rank_condition} AND NOT withdrawn {party_condition}
+   ), matches AS MATERIALIZED (
+    SELECT * FROM reports
+    WHERE (%(county)s='' OR county=%(county)s)
+      AND (%(constituency)s='' OR constituency=%(constituency)s)
+      AND (%(ward)s='' OR ward=%(ward)s)
+      AND (%(poll_station)s='' OR poll_station=%(poll_station)s)
+      AND (%(stream)s='' OR stream=%(stream)s)
+   ), page_rows AS (
+    SELECT * FROM matches ORDER BY deposited_at DESC,id DESC LIMIT %(limit)s OFFSET %(offset)s
+   )
+   SELECT (SELECT COUNT(*) FROM matches) AS total,
+          (SELECT jsonb_agg(page_rows ORDER BY deposited_at DESC,id DESC) FROM page_rows) AS rows,
+          ARRAY(SELECT DISTINCT county FROM reports WHERE county<>'' ORDER BY county) AS counties,
+          ARRAY(SELECT DISTINCT constituency FROM reports WHERE constituency<>''
+                AND (%(county)s='' OR county=%(county)s) ORDER BY constituency) AS constituencies,
+          ARRAY(SELECT DISTINCT ward FROM reports WHERE ward<>''
+                AND (%(county)s='' OR county=%(county)s)
+                AND (%(constituency)s='' OR constituency=%(constituency)s) ORDER BY ward) AS wards,
+          ARRAY(SELECT DISTINCT poll_station FROM reports WHERE poll_station<>''
+                AND (%(county)s='' OR county=%(county)s)
+                AND (%(constituency)s='' OR constituency=%(constituency)s)
+                AND (%(ward)s='' OR ward=%(ward)s) ORDER BY poll_station) AS stations,
+          ARRAY(SELECT DISTINCT stream FROM reports WHERE stream<>''
+                AND (%(county)s='' OR county=%(county)s)
+                AND (%(constituency)s='' OR constituency=%(constituency)s)
+                AND (%(ward)s='' OR ward=%(ward)s)
+                AND (%(poll_station)s='' OR poll_station=%(poll_station)s) ORDER BY stream) AS streams
+   """,params)
+  data=cur.fetchone()
+ return data["rows"] or [],data["total"],{
+  key:data[key] for key in ("counties","constituencies","wards","stations","streams")}
 
 @app.get("/opening-report-repository")
 def opening_report_repository():
@@ -10946,15 +10959,17 @@ def refresh_presentation_brand():
   time.sleep(10)
 
 
-if DATABASE_URL:
+_ARCHIVE_PHOTO_WORKER = __name__=="__main__" and sys.argv[1:]==["--archive-photos"]
+
+if DATABASE_URL and not _ARCHIVE_PHOTO_WORKER:
  threading.Thread(target=refresh_presentation_brand,name="presentation-brand-refresh",daemon=True).start()
  threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
- threading.Thread(target=run_history_report_photo_backfill,name="history-report-photos",daemon=True).start()
 
 
 # Begin warming database + Kobo voter tallies as soon as each Render worker is
 # ready. This work no longer sits on the critical path of a dashboard request.
-refresh_registered_tallies_background(load_saved=True)
+if not _ARCHIVE_PHOTO_WORKER:
+ refresh_registered_tallies_background(load_saved=True)
 
 from terminal_licensing import register_terminal_licensing
 register_terminal_licensing(app, central_control_db, terminal_assignment_rows, repository_admin_logged_in, {
@@ -10962,4 +10977,10 @@ register_terminal_licensing(app, central_control_db, terminal_assignment_rows, r
  "password":SMTP_PASSWORD,"ssl":SMTP_USE_SSL,
 })
 
-if __name__=="__main__": app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")))
+if __name__=="__main__":
+ if _ARCHIVE_PHOTO_WORKER:
+  if not DATABASE_URL:
+   raise SystemExit("Configure VOTING_DATABASE_URL or DATABASE_URL for archive photo processing.")
+  run_history_report_photo_backfill()
+ else:
+  app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")))
