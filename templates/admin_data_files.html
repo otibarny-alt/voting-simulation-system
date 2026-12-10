@@ -16,8 +16,10 @@
 <body>
 <header><b>Simulation Administration</b><a href="/">Training Ballot</a><a href="/report-repository">Report Repository</a><a href="{{ url_for('admin_party_branding') }}">Party Branding</a><form method="post" action="{{ url_for('repository_admin_logout') }}" style="display:inline"><button type="submit" class="repo-admin-link">Admin Logout</button></form></header>
 <main class="data-admin">
+ {% if not show_closed_streams %}
  {% if message %}<div class="data-message data-success top-message-ribbon" role="status" aria-live="polite">{{ message }}</div>{% endif %}
  {% if error %}<div class="data-message data-error top-message-ribbon" role="alert">{{ error }}</div>{% endif %}
+ {% endif %}
  <h1>Admin Data Files</h1>
  <p>Download or replace the electoral hierarchy, agents polling register, and Kobo membership fallback CSV files.</p>
  <section class="data-panel" id="terminal-reset" style="border:3px solid #ef7d00;background:#fff8e8">
@@ -25,6 +27,7 @@
   <p>View every active station and administratively release both its Entrance Verification and Voting Terminal sessions.</p>
   <div class="verification-admin-actions">
    <a class="verification-admin-link" href="{{ url_for('admin_terminal_resets') }}">Reset Verification &amp; Voting Terminals</a>
+   <a class="verification-admin-link" href="{{ url_for('admin_data_files', view='closed-streams', _anchor='closed-stream-administration') }}">Admin Reopen Voting Stream</a>
   </div>
  </section>
  <section class="data-panel" id="party-branding">
@@ -126,21 +129,31 @@
  </section>
  <section class="data-panel" id="closed-stream-administration">
   <h2>Closed Voting Stream Administration</h2>
-  <p>Reopen a formally closed training stream. Existing votes are preserved, previously generated PDFs are retired, and closing the stream again generates updated reports.</p>
+  <p>Reopen a formally closed training stream. Existing votes are preserved. Closing the stream again generates updated reports.</p>
+  {% if show_closed_streams %}
+ {% if message %}<div class="data-message data-success top-message-ribbon" role="status" aria-live="polite">{{ message }}</div>{% endif %}
+ {% if error %}<div class="data-message data-error top-message-ribbon" role="alert">{{ error }}</div>{% endif %}
+  {% endif %}
+  {% if not show_closed_streams %}
+  <a class="verification-admin-link" href="{{ url_for('admin_data_files', view='closed-streams', _anchor='closed-stream-administration') }}">View Closed Voting Streams</a>
+  {% endif %}
   {% if closed_streams_error %}<div class="data-message data-error">{{ closed_streams_error }}</div>{% endif %}
   {% if closed_streams %}
   <div style="overflow-x:auto">
    <table class="closed-stream-table">
-    <thead><tr><th>Date</th><th>Polling Station</th><th>Stream</th><th>Closed</th><th>Action</th></tr></thead>
+    <thead><tr><th>Date</th><th>County</th><th>Polling Station</th><th>Stream</th><th>Closed</th><th>Action</th></tr></thead>
     <tbody>
     {% for item in closed_streams %}
      <tr>
       <td>{{ item['session_date'] }}</td>
+      <td>{{ item['county']|replace('_',' ')|title }}</td>
       <td>{{ item['poll_station']|replace('_',' ')|title }}</td>
       <td>{{ item['stream']|replace('_',' ')|title }}</td>
       <td>{{ item['closed_at'] }}</td>
       <td>
        <form method="post" action="{{ url_for('admin_reopen_stream') }}" onsubmit="return confirm('ADMIN OVERRIDE: Reopen this closed training stream? Existing votes will be preserved.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="from_admin_data_files" value="1">
         <input type="hidden" name="poll_station" value="{{ item['poll_station'] }}">
         <input type="hidden" name="stream" value="{{ item['stream'] }}">
         <input type="hidden" name="session_date" value="{{ item['session_date'] }}">
@@ -152,7 +165,7 @@
     </tbody>
    </table>
   </div>
-  {% elif not closed_streams_error %}
+  {% elif show_closed_streams and not closed_streams_error %}
   <div class="closed-stream-empty">There are currently no formally closed streams available for reopening.</div>
   {% endif %}
  </section>

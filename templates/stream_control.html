@@ -210,9 +210,11 @@ if(openBtn){
  {% if stream_admin_logged_in %}
  <div class="admin-reopen-panel">
    <form method="post" action="/stream/admin-reopen"
-         onsubmit="return confirm('ADMIN OVERRIDE: Reopen this closed training stream so additional eligible voters can continue? Existing votes will be preserved. Previously deposited repository PDFs for this stream will be removed and regenerated after the stream is closed again.');">
+         onsubmit="return confirm('ADMIN OVERRIDE: Reopen this closed training stream so additional eligible voters can continue? Existing votes will be preserved.');">
+    <input type="hidden" name="csrf_token" value="{{ session.get('data_files_csrf', '') }}">
     <input type="hidden" name="poll_station" value="{{row['poll_station']}}">
     <input type="hidden" name="stream" value="{{row['stream']}}">
+    <input type="hidden" name="session_date" value="{{row['session_date']}}">
     <button type="submit" class="admin-reopen-btn">Admin Reopen Voting Stream</button>
    </form>
    <div class="admin-reopen-help"><b>Administrator override:</b> reopening preserves all existing votes and permits additional eligible voters to continue.</div>

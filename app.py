@@ -3586,6 +3586,10 @@ def stream_control():
   and current_lock.get("stream")==row["stream"]
  )
 
+ is_admin=repository_admin_logged_in()
+ if is_admin and not session.get("data_files_csrf"):
+  session["data_files_csrf"]=secrets.token_urlsafe(32)
+
  return render_template(
   "stream_control.html",
   row=row,poll_station=ps,stream=st,
@@ -3596,7 +3600,7 @@ def stream_control():
   can_close_now=official_close_reached(),
   official_close_time=close_time_message(),
   owns_current_stream=owns_current,
-  stream_admin_logged_in=repository_admin_logged_in(),
+  stream_admin_logged_in=is_admin,
   agent_access=current_agent_access(),
   error=recovery_error,
   reopened_notice=session.pop("stream_reopened_notice","") or session.pop("terminal_reset_notice","")
@@ -3604,66 +3608,38 @@ def stream_control():
 
 @app.post("/stream/admin-reopen")
 def admin_reopen_stream():
+ admin_page=url_for("admin_data_files",view="closed-streams",_anchor="closed-stream-administration")
  if not repository_admin_logged_in():
-  ps=(request.form.get("poll_station") or "").strip()
-  st=(request.form.get("stream") or "").strip()
-  nxt=url_for("stream_control",poll_station=ps,stream=st)
-  return redirect(url_for("repository_admin_login",next=nxt))
+  return redirect(url_for("repository_admin_login",next=admin_page))
+
+ token=session.get("data_files_csrf")
+ if not token or not hmac.compare_digest(request.form.get("csrf_token",""),token):
+  session["data_files_error"]="Security token expired. Reload the page and try again."
+  return redirect(admin_page)
 
  ps=(request.form.get("poll_station") or "").strip()
  st=(request.form.get("stream") or "").strip()
- requested_session_date=(request.form.get("session_date") or "").strip()
+ session_date=(request.form.get("session_date") or "").strip() or today_iso()
  if not ps or not st:
-  return redirect(url_for("stream_control"))
+  return redirect(admin_page)
 
- row=stream_session(ps,st,requested_session_date or None)
- session_date=str(row["session_date"] or today_iso()) if row else today_iso()
- if requested_session_date:session_date=requested_session_date
- central=global_lock_row(session_date,ps,st) if DATABASE_URL else None
- if row is None and central:
-  try:
-   row=recover_local_stream_session({
-    "session_date":session_date,"poll_station":ps,"stream":st,
-    "county":central.get("county") or "","constituency":central.get("constituency") or "",
-    "ward":central.get("ward") or "","poll_station_code":central.get("poll_station_code") or ""
-   })
-  except Exception as exc:
-   app.logger.warning("Admin reopen local-state recovery deferred: %s",exc)
- if not row or not row["closed_at"] or not central or not central.get("closed_at"):
-  return render_template(
-   "stream_control.html",row=row,poll_station=ps,stream=st,
-   open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
-   report_header_image_url=REPORT_HEADER_IMAGE_URL,
-   error="ADMIN REOPEN BLOCKED: this stream is not recorded as formally closed in both the local and central training records.",
-   can_close_now=official_close_reached(),official_close_time=close_time_message(),
-   owns_current_stream=False,stream_admin_logged_in=True
-  )
-
- lock_data={
-  "session_date":session_date,
-  "county":central.get("county") or row["county"] or "",
-  "constituency":central.get("constituency") or row["constituency"] or "",
-  "ward":central.get("ward") or row["ward"] or "",
-  "poll_station":ps,"stream":st,
-  "poll_station_code":central.get("poll_station_code") or row["poll_station_code"] or ""
- }
+ lock_data={"session_date":session_date,"poll_station":ps,"stream":st}
  try:
   if not admin_reopen_global_stream(lock_data):
-   raise RuntimeError("central closed-stream record could not be reopened")
- except Exception as exc:
-  return render_template(
-   "stream_control.html",row=row,poll_station=ps,stream=st,
-   open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
-   report_header_image_url=REPORT_HEADER_IMAGE_URL,
-   error=f"ADMIN REOPEN FAILED: {exc}",
-   can_close_now=False,official_close_time=close_time_message(),
-   owns_current_stream=False,stream_admin_logged_in=True
-  )
+   raise ValueError("The central record does not show this stream as formally closed for the selected date.")
+ except ValueError as exc:
+  session["data_files_error"]=f"ADMIN REOPEN FAILED: {exc}"
+  return redirect(admin_page)
+ except Exception:
+  app.logger.exception("Central stream reopen failed for %s / %s",ps,st)
+  session["data_files_error"]="ADMIN REOPEN FAILED: The central stream database could not confirm the change."
+  return redirect(admin_page)
 
- # Preserve every existing simulated vote; only reopen the stream status.
- c=con()
- c.execute("UPDATE stream_sessions SET closed_at=NULL WHERE id=?",(row["id"],))
- c.commit(); c.close()
+ # The central reopen is committed. Refresh any local copy if present.
+ try:
+  sync_local_stream_session(lock_data)
+ except Exception:
+  app.logger.exception("Local stream sync deferred after reopen for %s / %s",ps,st)
 
  # Keep the last published PDFs until a new close is successfully deposited.
  try:
@@ -3671,7 +3647,11 @@ def admin_reopen_stream():
  except Exception as exc:
   app.logger.warning("Could not unlock paper tallies during reopen: %s",exc)
 
- session["stream_reopened_notice"]="ADMIN REOPEN COMPLETE: this training stream is open again. Existing votes were preserved and new eligible voters may continue."
+ notice=f"ADMIN REOPEN COMPLETE: {ps} / {st} is open again. Existing votes were preserved."
+ if request.form.get("from_admin_data_files"):
+  session["data_files_message"]=notice
+ else:
+  session["stream_reopened_notice"]=notice
  session.pop("post_reset_new_stream_locked",None)
  session.pop("awaiting_new_stream_after_reset",None)
  session.pop("terminal_reset_completed",None)
@@ -3680,8 +3660,9 @@ def admin_reopen_stream():
                _WOMAN_REP_DASHBOARD_CACHE,_MNA_DASHBOARD_CACHE,_MCA_DASHBOARD_CACHE):
   cache["payload"]=None
 
- resp=redirect(url_for("stream_control",poll_station=ps,stream=st))
- return resp
+ if request.form.get("from_admin_data_files"):
+  return redirect(admin_page)
+ return redirect(url_for("stream_control",poll_station=ps,stream=st))
 
 @app.post("/stream/open")
 @agent_access_required
@@ -8863,25 +8844,20 @@ def admin_data_files():
   "filename":MEMBERSHIP_CSV_FILENAME,"size":0,
   "modified":"Live details are checked only when an action is requested", "remote":True,
  })
+ show_closed_streams=request.args.get("view")=="closed-streams"
  closed_streams=[]
  closed_streams_error=""
- try:
-  # This is a display-only query. Do not run con() schema maintenance or wait
-  # 30 seconds behind an active vote/report transaction while loading admin.
-  c=sqlite3.connect(DB,timeout=1)
-  c.row_factory=sqlite3.Row
-  c.execute("PRAGMA busy_timeout=1000")
+ if show_closed_streams:
   try:
-   closed_streams=c.execute("""SELECT session_date,county,constituency,ward,
-                                      poll_station,stream,closed_at
-                               FROM stream_sessions
-                               WHERE closed_at IS NOT NULL
-                               ORDER BY closed_at DESC,poll_station,stream""").fetchall()
-  finally:
-   c.close()
- except Exception as exc:
-  app.logger.exception("Admin closed-stream list could not be loaded")
-  closed_streams_error="Closed voting streams could not be loaded: "+str(exc)
+   with central_control_db() as conn, conn.cursor() as cur:
+    cur.execute("""SELECT session_date,county,poll_station,stream,closed_at
+                   FROM simulation_terminal_locks
+                   WHERE closed_at IS NOT NULL
+                   ORDER BY closed_at DESC,poll_station,stream""")
+    closed_streams=cur.fetchall()
+  except Exception:
+   app.logger.exception("Admin closed-stream list could not be loaded")
+   closed_streams_error="The central closed-stream list could not be loaded. Reload this page to retry."
  master_batches=[]
  master_register_error=""
  if master_register.configured():
@@ -8894,7 +8870,7 @@ def admin_data_files():
   message=session.pop("data_files_message",None),error=session.pop("data_files_error",None),
   persistent=bool(DATA_UPLOAD_DIR),voter_verification_base_url=VOTER_VERIFICATION_BASE_URL,
   candidate_portal_base_url=CANDIDATE_PORTAL_BASE_URL,
-  closed_streams=closed_streams,closed_streams_error=closed_streams_error,
+  show_closed_streams=show_closed_streams,closed_streams=closed_streams,closed_streams_error=closed_streams_error,
   master_register_configured=master_register.configured(),master_batches=master_batches,
   master_register_error=master_register_error,master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
   phone_backfill_state=dict(_PHONE_BACKFILL_STATE)
