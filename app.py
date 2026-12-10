@@ -1744,10 +1744,10 @@ def global_lock_row(session_date,poll_station,stream):
    """,(session_date,poll_station,stream))
    return cur.fetchone()
 
-def claim_global_lock(lock_data, owner_token, *, allow_create=True):
+def claim_global_lock(lock_data, owner_token):
  """
  Atomically reserve one stream to one device for the day.
- Return whether the claim succeeded, the central row, and whether it was newly created.
+ Returns (True, row) when this device owns/claimed it; (False, row) when another device owns it.
  """
  if not DATABASE_URL:
   raise RuntimeError("Global device locking is not configured. Set DATABASE_URL to Render PostgreSQL.")
@@ -1756,19 +1756,17 @@ def claim_global_lock(lock_data, owner_token, *, allow_create=True):
  th=token_hash(owner_token)
  with central_control_db() as conn:
   with conn.cursor() as cur:
-   claimed=False
-   if allow_create:
-    cur.execute("""
-     INSERT INTO simulation_terminal_locks(
-       session_date,poll_station,stream,county,constituency,ward,poll_station_code,owner_token_hash,locked_at,voting_method,released_at
-     ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL)
-     ON CONFLICT (session_date,poll_station,stream) DO NOTHING
-    """,(
-     lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],
-     lock_data.get("county",""),lock_data.get("constituency",""),lock_data.get("ward",""),
-     lock_data.get("poll_station_code",""),th,now,lock_data.get("voting_method")
-    ))
-    claimed=cur.rowcount==1
+   cur.execute("""
+    INSERT INTO simulation_terminal_locks(
+      session_date,poll_station,stream,county,constituency,ward,poll_station_code,owner_token_hash,locked_at,voting_method,released_at
+    ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL)
+    ON CONFLICT (session_date,poll_station,stream) DO NOTHING
+   """,(
+    lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],
+    lock_data.get("county",""),lock_data.get("constituency",""),lock_data.get("ward",""),
+    lock_data.get("poll_station_code",""),th,now,lock_data.get("voting_method")
+   ))
+   claimed=cur.rowcount==1
    cur.execute("""
     SELECT * FROM simulation_terminal_locks
     WHERE session_date=%s AND poll_station=%s AND stream=%s
@@ -1777,13 +1775,13 @@ def claim_global_lock(lock_data, owner_token, *, allow_create=True):
    row=cur.fetchone()
   if lock_data.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
    conn.rollback()
-   return False,None,False
+   return False,None
   conn.commit()
  if claimed:
-  return True,row,True
- # A terminal claim cannot reopen a formally closed stream.
- if row and (row.get("closed_at") or row.get("voting_method") not in (None,"",lock_data["voting_method"])):
-  return False,row,False
+  return True,row
+ # A formally closed stream can never be reopened on the same election/session date.
+ if row and row.get("closed_at"):
+  return False,row
 
  # If an earlier record was explicitly released by the owning device, allow a fresh claim.
  if row and row.get("released_at"):
@@ -1791,12 +1789,11 @@ def claim_global_lock(lock_data, owner_token, *, allow_create=True):
    with conn.cursor() as cur:
     cur.execute("""
      UPDATE simulation_terminal_locks
-     SET county=%s,constituency=%s,ward=%s,poll_station_code=%s,owner_token_hash=%s,voting_method=%s,released_at=NULL
+     SET county=%s,constituency=%s,ward=%s,poll_station_code=%s,owner_token_hash=%s,locked_at=%s,voting_method=%s,released_at=NULL
      WHERE session_date=%s AND poll_station=%s AND stream=%s AND released_at IS NOT NULL AND closed_at IS NULL
-       AND (voting_method IS NULL OR voting_method='' OR voting_method=%s)
     """,(
      lock_data.get("county",""),lock_data.get("constituency",""),lock_data.get("ward",""),
-     lock_data.get("poll_station_code",""),th,lock_data.get("voting_method"),lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],lock_data["voting_method"]
+     lock_data.get("poll_station_code",""),th,now,lock_data.get("voting_method"),lock_data["session_date"],lock_data["poll_station"],lock_data["stream"]
     ))
     reclaimed=cur.rowcount==1
     cur.execute("""
@@ -1807,10 +1804,10 @@ def claim_global_lock(lock_data, owner_token, *, allow_create=True):
     row=cur.fetchone()
    if lock_data.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
     conn.rollback()
-    return False,None,False
+    return False,None
    conn.commit()
-  return reclaimed,row,False
- return bool(row and hmac.compare_digest(row.get("owner_token_hash",""),th)),row,False
+  return reclaimed,row
+ return bool(row and hmac.compare_digest(row.get("owner_token_hash",""),th)),row
 
 def owns_global_lock(lock_data, owner_token):
  if not lock_data or not owner_token or not DATABASE_URL:
@@ -1831,7 +1828,7 @@ def mark_global_stream_closed(lock_data, owner_token):
     UPDATE simulation_terminal_locks
     SET closed_at=%s
     WHERE session_date=%s AND poll_station=%s AND stream=%s
-      AND owner_token_hash=%s AND closed_at IS NULL AND released_at IS NULL
+      AND owner_token_hash=%s AND closed_at IS NULL
    """,(now,lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],token_hash(owner_token)))
    ok=cur.rowcount==1
    if not ok:
@@ -1854,8 +1851,8 @@ def mark_global_stream_closed(lock_data, owner_token):
 def admin_reopen_global_stream(lock_data):
  """
  Administrator-only override used to reopen a formally closed TRAINING stream.
- An active device retains ownership. A released lock stays available to
- the authenticated station terminal, and recorded votes remain intact.
+ The original remote voting terminal remains the lock owner, while all
+ existing simulated votes remain intact.
  """
  if not DATABASE_URL or not lock_data:
   return False
@@ -1874,7 +1871,7 @@ def admin_reopen_global_stream(lock_data):
     raise ValueError("A stream cannot reopen after its paper tally has been submitted and locked.")
    cur.execute("""
     UPDATE simulation_terminal_locks
-    SET closed_at=NULL
+    SET released_at=NULL, closed_at=NULL
     WHERE session_date=%s AND poll_station=%s AND stream=%s
       AND closed_at IS NOT NULL
    """,(lock_data["session_date"],lock_data["poll_station"],lock_data["stream"]))
@@ -2925,7 +2922,7 @@ def stream_session(poll_station,stream,session_date=None):
  c=con(); row=c.execute("SELECT * FROM stream_sessions WHERE session_date=? AND poll_station=? AND stream=?",
  (session_date,poll_station,stream)).fetchone(); c.close(); return row
 
-def recover_local_stream_session(lock, central=None):
+def recover_local_stream_session(lock):
  """Rebuild an ephemeral SQLite stream row from its central PostgreSQL lock.
 
  Render deployments can replace the local filesystem while the signed browser
@@ -2936,8 +2933,7 @@ def recover_local_stream_session(lock, central=None):
  session_date=str(lock.get("session_date") or today_iso())
  station=str(lock.get("poll_station") or "").strip();stream=str(lock.get("stream") or "").strip()
  if not station or not stream:return None
- if central is None:
-  central=global_lock_row(session_date,station,stream)
+ central=global_lock_row(session_date,station,stream)
  if not central:return None
  opened_at=str(central.get("locked_at") or kenya_now().isoformat(timespec="seconds"))
  closed_at=central.get("closed_at") or None
@@ -3707,7 +3703,7 @@ def open_stream():
    error="OPENING BLOCKED: select a polling station and stream, then try again."
   ),400
 
- # Keep the local opening record. PostgreSQL decides whether it is still closed.
+ # A formally closed stream can only be reopened through the authenticated administrator override.
  try:
   previous_session=stream_session(ps,st)
  except Exception as exc:
@@ -3718,6 +3714,14 @@ def open_stream():
    report_header_image_url=REPORT_HEADER_IMAGE_URL,
    error=f"OPENING TEMPORARILY UNAVAILABLE: the terminal stream database did not respond. Wait a few seconds and retry. {exc}"
   ),503
+ if previous_session and previous_session["closed_at"]:
+  return render_template(
+   "stream_control.html",row=previous_session,poll_station=ps,stream=st,
+   open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
+   report_header_image_url=REPORT_HEADER_IMAGE_URL,
+   error="REOPENING BLOCKED: this voting stream is formally closed. An administrator must use the Admin Reopen control.",
+   can_close_now=official_close_reached(),official_close_time=close_time_message()
+  )
 
  # Read the signed local assignment without performing a separate central DB
  # lookup. claim_global_lock() below atomically checks the authoritative row,
@@ -3756,8 +3760,7 @@ def open_stream():
             "ward":str(agent.get("ward") or "").strip(),"poll_station":ps,"stream":st,
             "poll_station_code":str(agent.get("poll_station_code") or "").strip(),"session_date":today_iso(),
             "voting_method":agent["voting_method"]}
- existing_owner=request.cookies.get(TERMINAL_OWNER_COOKIE,"")
- owner_token=existing_owner or secrets.token_urlsafe(32)
+ owner_token=request.cookies.get(TERMINAL_OWNER_COOKIE,"") or secrets.token_urlsafe(32)
 
  pending_release=pending_terminal_release()
  if pending_release:
@@ -3780,10 +3783,7 @@ def open_stream():
    ),409
 
  try:
-  claimed,central_row,new_stream=claim_global_lock(
-   lock_data,owner_token,
-   allow_create=not (previous_session and previous_session["closed_at"])
-  )
+  claimed,central_row=claim_global_lock(lock_data,owner_token)
  except Exception as exc:
   app.logger.exception("Could not atomically claim central stream lock for %s / %s",ps,st)
   return render_template(
@@ -3796,9 +3796,7 @@ def open_stream():
  if not claimed:
   if agent.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
    return Response(ELECTRONIC_CLOSE_NOTICE,status=409)
-  if (central_row and central_row.get("closed_at")) or (
-   central_row is None and previous_session and previous_session["closed_at"]
-  ):
+  if central_row and central_row.get("closed_at"):
    return render_template(
     "stream_control.html",row=previous_session,poll_station=ps,stream=st,
     open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
@@ -3806,8 +3804,6 @@ def open_stream():
     error="REOPENING BLOCKED: this voting stream is formally closed. An administrator must use the Admin Reopen control.",
     can_close_now=official_close_reached(),official_close_time=close_time_message()
    )
-  if central_row and central_row.get("voting_method") not in (None,"",lock_data["voting_method"]):
-   return Response("Choose the stream's original voting method when pairing the terminals.",status=409)
   locked_at=(central_row or {}).get("locked_at","")
   return render_template(
    "stream_control.html",row=None,poll_station=ps,stream=st,
@@ -3826,39 +3822,29 @@ def open_stream():
 
  c=None
  try:
-  if previous_session:
-   if previous_session["closed_at"]:
-    c=con()
-    c.execute("UPDATE stream_sessions SET closed_at=NULL WHERE id=?",(previous_session["id"],))
-    c.commit()
-  elif not new_stream:
-   if recover_local_stream_session(lock_data,central_row) is None:
-    raise RuntimeError("The existing central stream could not be restored locally.")
-  else:
-   c=con()
-   c.execute("""INSERT OR IGNORE INTO stream_sessions
-   (session_date,county,constituency,ward,poll_station,stream,poll_station_code,opened_at,
-    opening_zero_votes,opening_precast_voters,opening_lat,opening_lon,opening_accuracy)
-   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",(today_iso(),str(agent.get("county") or "").strip(),str(agent.get("constituency") or "").strip(),str(agent.get("ward") or "").strip(),ps,st,
-    str(agent.get("poll_station_code") or "").strip(),now,1 if precast==0 else 0,precast,opening_lat,opening_lon,opening_accuracy))
-   c.commit()
+  c=con()
+  c.execute("""INSERT OR IGNORE INTO stream_sessions
+  (session_date,county,constituency,ward,poll_station,stream,poll_station_code,opened_at,
+   opening_zero_votes,opening_precast_voters,opening_lat,opening_lon,opening_accuracy)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",(today_iso(),str(agent.get("county") or "").strip(),str(agent.get("constituency") or "").strip(),str(agent.get("ward") or "").strip(),ps,st,
+   str(agent.get("poll_station_code") or "").strip(),now,1 if precast==0 else 0,precast,opening_lat,opening_lon,opening_accuracy))
+  c.commit()
  except Exception:
   if c is not None:
    try: c.rollback()
    except Exception: pass
   # Do not strand a central lock when the local stream record could not be
   # created. Releasing it lets the same terminal safely retry the operation.
-  if new_stream or not existing_owner:
-   try:
-    release_global_lock(lock_data,owner_token)
-   except Exception as release_exc:
-    app.logger.warning("Could not release central lock after local open failure: %s",release_exc)
+  try:
+   release_global_lock(lock_data,owner_token)
+  except Exception as release_exc:
+   app.logger.warning("Could not release central lock after local open failure: %s",release_exc)
   app.logger.exception("Local stream creation failed for %s / %s",ps,st)
   return render_template(
    "stream_control.html",row=None,poll_station=ps,stream=st,
    open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
    report_header_image_url=REPORT_HEADER_IMAGE_URL,
-   error="OPENING FAILED: the terminal database could not create this stream. Please retry from Stream Control."
+   error="OPENING FAILED: the terminal database could not create this stream. The central lock was released; please select the stream and try again."
   )
  finally:
   if c is not None:
@@ -3876,14 +3862,13 @@ def open_stream():
  # Opening is already committed locally and centrally. Repository generation
  # runs independently so a slow candidate image/service cannot delay the
  # officer's transition to the opened-stream control page.
- if new_stream and not previous_session:
-  defer_opening_report_deposit({
-   "session_date":today_iso(),"county":str(agent.get("county") or "").strip(),
-   "constituency":str(agent.get("constituency") or "").strip(),"ward":str(agent.get("ward") or "").strip(),
-   "poll_station":ps,"stream":st,"opened_at":now,"poll_station_code":agent.get("poll_station_code",""),
-   "opening_precast_voters":precast,
-   "opening_lat":opening_lat,"opening_lon":opening_lon,"opening_accuracy":opening_accuracy
-  })
+ defer_opening_report_deposit({
+  "session_date":today_iso(),"county":str(agent.get("county") or "").strip(),
+  "constituency":str(agent.get("constituency") or "").strip(),"ward":str(agent.get("ward") or "").strip(),
+  "poll_station":ps,"stream":st,"opened_at":now,"poll_station_code":agent.get("poll_station_code",""),
+  "opening_precast_voters":precast,
+  "opening_lat":opening_lat,"opening_lon":opening_lon,"opening_accuracy":opening_accuracy
+ })
 
  resp=redirect(url_for("stream_control",poll_station=ps,stream=st))
  resp.set_cookie(TERMINAL_LOCK_COOKIE,terminal_serializer().dumps(lock_data),
@@ -4591,15 +4576,12 @@ def cast():
   init_dashboard_db(); init_voter_access_db()
   with central_control_db() as conn:
    with conn.cursor() as cur:
-    cur.execute("""SELECT closed_at,released_at,owner_token_hash FROM simulation_terminal_locks
+    cur.execute("""SELECT closed_at,released_at FROM simulation_terminal_locks
                    WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",
                 (session_date,geo["poll_station"],geo["stream"]))
     open_stream_lock=cur.fetchone()
     if not open_stream_lock or open_stream_lock.get("closed_at") or open_stream_lock.get("released_at"):
      raise ValueError("The stream is no longer open. This ballot was not saved.")
-    owner=request.cookies.get(TERMINAL_OWNER_COOKIE,"")
-    if not owner or not hmac.compare_digest(open_stream_lock.get("owner_token_hash") or "",token_hash(owner)):
-     raise ValueError("This Voting Terminal no longer owns the stream. This ballot was not saved.")
     cur.execute("""INSERT INTO voter_status(election_id,national_id)
                    VALUES(%s,%s) ON CONFLICT(election_id,national_id) DO NOTHING""",
                 (ELECTION_ID,voter))
@@ -8704,38 +8686,18 @@ def admin_terminal_resets():
   elif not AGENT_SSO_SECRET:
    flash("Terminal reset bridge is not configured. Set the same AGENT_SSO_SECRET on both Render services.","error")
   else:
-   assigned=[row for row in assignments if str(row.get("entrance_id") or "").strip()==terminal_id]
-   if len(assigned)!=1:
-    flash("This entrance terminal does not have a unique station and stream assignment.","error")
-    return redirect(url_for("admin_terminal_resets",**{key:value for key,value in filters.items() if value}))
-   assignment=assigned[0]
-   reset_key=(today_iso(),assignment["polling_station"],assignment["stream"])
    try:
-    current_lock=global_lock_row(*reset_key)
     response=requests.post(
      f"{VOTER_VERIFICATION_BASE_URL}/api/admin/terminal-sessions/{quote(terminal_id,safe='')}/release",
      headers={"X-Terminal-Bridge-Secret":AGENT_SSO_SECRET},timeout=(4,10))
     payload=response.json() if response.content else {}
-   except Exception:
-    app.logger.exception("Station terminal admin reset failed")
-    flash("The station reset could not be confirmed. Check both terminal sessions and retry if needed.","error")
-   else:
     if response.ok and payload.get("ok"):
-     try:
-      if current_lock and not current_lock.get("released_at"):
-       with central_control_db() as conn, conn.cursor() as cur:
-        cur.execute("""UPDATE simulation_terminal_locks SET released_at=%s
-                       WHERE session_date=%s AND poll_station=%s AND stream=%s
-                         AND owner_token_hash=%s AND released_at IS NULL""",(
-         kenya_now().isoformat(timespec="seconds"),*reset_key,current_lock["owner_token_hash"]))
-        conn.commit()
-     except Exception:
-      app.logger.exception("Could not release the station stream lock after terminal reset")
-      flash("Both terminal sessions were signed out, but the stream lock release could not be confirmed.","error")
-     else:
-      flash("Verification and Voting Terminal sessions were released. This station can now log in again.","success")
+     flash("Verification and Voting Terminal sessions were released. This station can now log in again.","success")
     else:
      flash(str(payload.get("message") or payload.get("error") or "The station terminal could not be reset."),"error")
+   except Exception:
+    app.logger.exception("Station terminal admin reset failed")
+    flash("The Verification service could not be reached. No terminal session was changed. Retry shortly.","error")
   return redirect(url_for("admin_terminal_resets",**{key:value for key,value in filters.items() if value}))
  terminals=[];error=None
  if not filters["county"]:
