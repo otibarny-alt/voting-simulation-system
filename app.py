@@ -281,9 +281,9 @@ def reset_session_preserving_terminal():
  session.permanent=True
 
 
-def pulse_terminal_lease(action="active"):
+def pulse_terminal_lease(action="active", *, terminal=None):
  """Refresh or release the verifier-side voting-terminal reservation."""
- data=session.get("voting_agent")
+ data=session.get("voting_agent") if terminal is None else terminal
  if not isinstance(data,dict):
   return False
  terminal_id=str(data.get("agent_id") or "").strip()
@@ -304,6 +304,10 @@ def pulse_terminal_lease(action="active"):
    error_message=str((response.json() or {}).get("error") or "").strip()
   except (ValueError,TypeError):
    error_message=""
+  # Only an explicit terminal conflict can invalidate a signed-in device.
+  if response.status_code!=409 or not error_message:
+   app.logger.warning("Verification lease service returned HTTP %s",response.status_code)
+   return None
   if "Verification Terminal for this station is not logged in" in error_message:
    session["terminal_pause_reason"]="entrance_terminal_offline"
    session["terminal_pause_message"]=(
@@ -670,22 +674,24 @@ def agent_access():
       nonce TEXT PRIMARY KEY,agent_id TEXT NOT NULL,used_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
     cur.execute("INSERT INTO simulation_agent_handoffs(nonce,agent_id) VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING nonce",
                 (str(payload["nonce"]),str(payload["agent_id"])))
-    accepted=cur.fetchone()
+    if not cur.fetchone():
+     return Response("This Voting Terminal access link has already been used. Return to the Voting Terminal login and try again.",status=403)
+    lease_status=pulse_terminal_lease("active",terminal=payload)
+    if lease_status is not True:
+     conn.rollback()
+     if lease_status is None:
+      return Response("Verification is temporarily unreachable. Retry this page to complete the same sign-in.",status=503)
+     return Response("The Voting Terminal reservation could not be confirmed. Check the Entrance Verification Terminal and retry.",status=409)
    conn.commit()
- except Exception as exc:
+ except Exception:
   app.logger.exception("Could not consume agent handoff")
   return render_template("terminal_database_unavailable.html",
    voter_verification_base_url=VOTER_VERIFICATION_BASE_URL),503
- if not accepted:
-  return Response("This Voting Terminal access link has already been used. Return to the Voting Terminal login and try again.",status=403)
  session["voting_agent"]={k:str(payload.get(k) or "").strip() for k in (
   "agent_id","agent_name","terminal_role","terminal_session_token","county","constituency","ward","poll_station","poll_station_code","stream","voting_method","election_id"
  )}
  session["voting_agent"]["authenticated_at"]=time.time()
  session.permanent=True
- if not pulse_terminal_lease("active"):
-  session.pop("voting_agent",None)
-  return Response("The Voting Terminal reservation could not be confirmed. Return to the Voting Terminal login and try again.",status=409)
  session["terminal_lease_checked_at"]=time.time()
  response=redirect(url_for("stream_control"))
  return set_voting_terminal_access_cookie(response,session["voting_agent"])
@@ -8503,15 +8509,16 @@ def hold_reset_guard_on_voting_writes():
  # A reset waits for in-flight operations to finish and holds the same lock
  # exclusively. New operations fail while the persisted reset is incomplete.
  if request.method!="POST" and request.endpoint!="agent_access":return
- init_universal_reset_db()
- conn=central_control_db()
+ conn=None
  try:
+  init_universal_reset_db()
+  conn=central_control_db()
   last=guard_reset_writes(conn)
  except UniversalResetInProgress as exc:
-  conn.close()
+  if conn is not None:conn.close()
   return Response(str(exc),status=503)
  except Exception:
-  conn.close()
+  if conn is not None:conn.close()
   app.logger.exception("Could not confirm universal reset status")
   return Response("Terminal reset status is temporarily unavailable. Retry shortly.",status=503)
  g.universal_reset_guard=conn
@@ -9633,7 +9640,8 @@ def id_serial_lookup():
  polling_station=None
  error=None
  national_id=""
- if lookup_terminal:
+ lease_unavailable=False
+ if lookup_terminal and request.method=="POST":
   try:
    if not serial_lookup_lease_is_current(lookup_terminal):
     session.pop("serial_lookup_terminal",None);lookup_terminal=None
@@ -9643,11 +9651,14 @@ def id_serial_lookup():
    # Do not destroy a valid browser login merely because PostgreSQL or Render
    # was briefly unreachable. The page remains usable and its heartbeat will
    # renew the same token as soon as the service recovers.
-   error="Connection interrupted. This terminal remains signed in and will reconnect automatically."
+   lease_unavailable=True
+   error="Connection interrupted. This terminal remains signed in. Retry the lookup after reconnecting."
  if request.method=="POST":
   supplied=request.form.get("csrf_token","")
   if not supplied or not hmac.compare_digest(supplied,token):
    error="Security token expired. Reload the page and try again."
+  elif lease_unavailable:
+   pass  # Keep the session but wait for authoritative lease validation.
   elif not lookup_terminal:
    terminal_id=str(request.form.get("terminal_id") or "").strip()
    terminal_password=str(request.form.get("terminal_password") or "")
