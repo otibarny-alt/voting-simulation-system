@@ -79,7 +79,7 @@ The polling-station stream is centrally reserved to this device. Another device 
  <div><label>Stream</label><select id=sc_stream name=stream required disabled><option value="">Select Stream</option></select></div>
 </div>
 {% endif %}
-<p>Scheduled opening: <b>{{open_time or "Not configured"}}</b> &nbsp; Official closing: <b>08:00 (8:00 AM) — TESTING</b></p>
+<p>Scheduled opening: <b>{{open_time or "Not configured"}}</b> &nbsp; Official closing: <b>{% if agent_access and agent_access.voting_method == 'electronic' %}7:00 p.m. Kenya time (automatic){% else %}{{ official_close_time or 'See closing instructions' }}{% endif %}</b></p>
 <div class="open-stream-submit-row"><button type="button" id="open_stream_btn" class="open-stream-submit-btn">Capture Opening Snapshot & Open Stream</button></div></form>
 <script>
 const $=id=>document.getElementById(id);

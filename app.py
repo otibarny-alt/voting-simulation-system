@@ -329,6 +329,9 @@ def electronic_ballot_required(fn):
    return Response("PAPER VOTING ONLY. Issue paper ballots after entrance verification.",status=409)
   if method!="electronic":
    return Response("Station voting method is missing. Reset and pair the terminals again.",status=409)
+  lock=terminal_lock() or {}
+  if electronic_cutoff_reached(lock.get("session_date")):
+   return Response(ELECTRONIC_CLOSE_NOTICE,status=409)
   return fn(*args,**kwargs)
  return wrapped
 
@@ -749,13 +752,15 @@ def stream_finalization_status():
   init_terminal_lock_db()
   with central_control_db() as conn:
    with conn.cursor() as cur:
-    cur.execute("""SELECT session_date,closed_at,released_at FROM simulation_terminal_locks
+    cur.execute("""SELECT session_date,closed_at,released_at,voting_method FROM simulation_terminal_locks
                    WHERE poll_station=%s AND stream=%s
                    ORDER BY session_date DESC,locked_at DESC LIMIT 1""",
                 (poll_station,stream))
     row=cur.fetchone()
    conn.commit()
-  closed=bool(row and row.get("closed_at"))
+  closed=bool(row and (row.get("closed_at") or (
+   row.get("voting_method")=="electronic" and electronic_cutoff_reached(row["session_date"])
+  )))
   reports_generated=0
   if closed:
    init_repository_db()
@@ -837,6 +842,15 @@ _REPO_FILTER_TTL = int(os.getenv("REPO_FILTER_TTL_SECONDS", "120") or 120)
 
 def kenya_now():
  return datetime.now(KENYA_TZ)
+
+ELECTRONIC_CLOSE_TIME = dt_time(19, 0)
+ELECTRONIC_CLOSE_NOTICE = "Electronic voting closed at 7:00 p.m. Kenya time."
+
+def electronic_cutoff_reached(session_date=None):
+ now=kenya_now()
+ day=date.fromisoformat(session_date) if session_date else now.date()
+ return now >= datetime.combine(day,ELECTRONIC_CLOSE_TIME,tzinfo=KENYA_TZ)
+
 
 def official_close_reached():
  now=kenya_now()
@@ -1423,6 +1437,7 @@ def init_terminal_lock_db():
     """)
     cur.execute("ALTER TABLE simulation_terminal_locks ADD COLUMN IF NOT EXISTS closed_at TEXT")
     cur.execute("ALTER TABLE simulation_terminal_locks ADD COLUMN IF NOT EXISTS poll_station_code TEXT")
+    cur.execute("ALTER TABLE simulation_terminal_locks ADD COLUMN IF NOT EXISTS voting_method TEXT")
    conn.commit()
   _TERMINAL_LOCK_DB_READY=True
 
@@ -1712,13 +1727,13 @@ def claim_global_lock(lock_data, owner_token):
   with conn.cursor() as cur:
    cur.execute("""
     INSERT INTO simulation_terminal_locks(
-      session_date,poll_station,stream,county,constituency,ward,poll_station_code,owner_token_hash,locked_at,released_at
-    ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL)
+      session_date,poll_station,stream,county,constituency,ward,poll_station_code,owner_token_hash,locked_at,voting_method,released_at
+    ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL)
     ON CONFLICT (session_date,poll_station,stream) DO NOTHING
    """,(
     lock_data["session_date"],lock_data["poll_station"],lock_data["stream"],
     lock_data.get("county",""),lock_data.get("constituency",""),lock_data.get("ward",""),
-    lock_data.get("poll_station_code",""),th,now
+    lock_data.get("poll_station_code",""),th,now,lock_data.get("voting_method")
    ))
    claimed=cur.rowcount==1
    cur.execute("""
@@ -1727,6 +1742,9 @@ def claim_global_lock(lock_data, owner_token):
     LIMIT 1
    """,(lock_data["session_date"],lock_data["poll_station"],lock_data["stream"]))
    row=cur.fetchone()
+  if lock_data.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
+   conn.rollback()
+   return False,None
   conn.commit()
  if claimed:
   return True,row
@@ -1740,11 +1758,11 @@ def claim_global_lock(lock_data, owner_token):
    with conn.cursor() as cur:
     cur.execute("""
      UPDATE simulation_terminal_locks
-     SET county=%s,constituency=%s,ward=%s,poll_station_code=%s,owner_token_hash=%s,locked_at=%s,released_at=NULL
-     WHERE session_date=%s AND poll_station=%s AND stream=%s AND released_at IS NOT NULL
+     SET county=%s,constituency=%s,ward=%s,poll_station_code=%s,owner_token_hash=%s,locked_at=%s,voting_method=%s,released_at=NULL
+     WHERE session_date=%s AND poll_station=%s AND stream=%s AND released_at IS NOT NULL AND closed_at IS NULL
     """,(
      lock_data.get("county",""),lock_data.get("constituency",""),lock_data.get("ward",""),
-     lock_data.get("poll_station_code",""),th,now,lock_data["session_date"],lock_data["poll_station"],lock_data["stream"]
+     lock_data.get("poll_station_code",""),th,now,lock_data.get("voting_method"),lock_data["session_date"],lock_data["poll_station"],lock_data["stream"]
     ))
     reclaimed=cur.rowcount==1
     cur.execute("""
@@ -1753,6 +1771,9 @@ def claim_global_lock(lock_data, owner_token):
      LIMIT 1
     """,(lock_data["session_date"],lock_data["poll_station"],lock_data["stream"]))
     row=cur.fetchone()
+   if lock_data.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
+    conn.rollback()
+    return False,None
    conn.commit()
   return reclaimed,row
  return bool(row and hmac.compare_digest(row.get("owner_token_hash",""),th)),row
@@ -1804,8 +1825,11 @@ def admin_reopen_global_stream(lock_data):
  with central_control_db() as conn:
   with conn.cursor() as cur:
    key=(lock_data["session_date"],lock_data["poll_station"],lock_data["stream"])
-   cur.execute("""SELECT 1 FROM simulation_terminal_locks
+   cur.execute("""SELECT voting_method FROM simulation_terminal_locks
                   WHERE session_date=%s AND poll_station=%s AND stream=%s FOR UPDATE""",key)
+   current=cur.fetchone()
+   if current and current.get("voting_method")!="paper" and electronic_cutoff_reached(key[0]):
+    raise ValueError(ELECTRONIC_CLOSE_NOTICE+" The stream cannot reopen after the cutoff.")
    cur.execute("""SELECT 1 FROM simulation_paper_tally_submissions
                   WHERE session_date=%s AND poll_station=%s AND stream=%s LIMIT 1""",key)
    if cur.fetchone():
@@ -3563,6 +3587,8 @@ def open_stream():
  f=request.form; ps=f.get("poll_station","").strip(); st=f.get("stream","").strip()
 
  agent=current_agent_access()
+ if agent.get("voting_method")=="electronic" and electronic_cutoff_reached():
+  return Response(ELECTRONIC_CLOSE_NOTICE,status=409)
  if agent.get("voting_method") not in STATION_VOTING_METHODS:
   return Response("Station voting method is missing. Ask the administrator to reset and pair the terminals again.",status=409)
  if norm_key(ps)!=norm_key(agent.get("poll_station")) or norm_key(st)!=norm_key(agent.get("stream")):
@@ -3632,7 +3658,8 @@ def open_stream():
  # opening snapshot and clearly certify that this was not a clean-zero opening.
  lock_data={"county":str(agent.get("county") or "").strip(),"constituency":str(agent.get("constituency") or "").strip(),
             "ward":str(agent.get("ward") or "").strip(),"poll_station":ps,"stream":st,
-            "poll_station_code":str(agent.get("poll_station_code") or "").strip(),"session_date":today_iso()}
+            "poll_station_code":str(agent.get("poll_station_code") or "").strip(),"session_date":today_iso(),
+            "voting_method":agent["voting_method"]}
  owner_token=request.cookies.get(TERMINAL_OWNER_COOKIE,"") or secrets.token_urlsafe(32)
 
  pending_release=pending_terminal_release()
@@ -3667,6 +3694,8 @@ def open_stream():
   ),503
 
  if not claimed:
+  if agent.get("voting_method")=="electronic" and electronic_cutoff_reached(lock_data["session_date"]):
+   return Response(ELECTRONIC_CLOSE_NOTICE,status=409)
   if central_row and central_row.get("closed_at"):
    return render_template(
     "stream_control.html",row=previous_session,poll_station=ps,stream=st,
@@ -3771,6 +3800,8 @@ def close_stream():
   return Response("Station voting method is missing. Ask the administrator to reset and pair the terminals again.",status=409)
  if norm_key(ps)!=norm_key(agent.get("poll_station")) or norm_key(st)!=norm_key(agent.get("stream")):
   return Response("CLOSING BLOCKED: this agent is not assigned to this polling-station stream.",status=403)
+ if agent["voting_method"]=="electronic" and electronic_cutoff_reached((terminal_lock() or {}).get("session_date")):
+  return redirect(url_for("stream_control",poll_station=ps,stream=st),code=303)
  lock=terminal_lock()
 
  if not lock or lock.get("poll_station")!=ps or lock.get("stream")!=st:
@@ -4460,6 +4491,12 @@ def cast():
     cur.execute("""UPDATE voter_status SET voted_at=NOW(),voted_at_station=%s,verified_by=%s
                    WHERE election_id=%s AND national_id=%s""",
                 (geo.get("poll_station",""),"ELECTRONIC_BALLOT",ELECTION_ID,voter))
+    # Check the database clock after any lock waits and just before commit.
+    cur.execute("""SELECT clock_timestamp() >=
+                   ((%s::date + time '19:00') AT TIME ZONE 'Africa/Nairobi') AS past_cutoff""",
+                (session_date,))
+    if cur.fetchone()["past_cutoff"]:
+     raise ValueError(ELECTRONIC_CLOSE_NOTICE+" This ballot was not saved.")
    conn.commit()
   c.execute("UPDATE demo_votes SET dashboard_mirrored=1 WHERE voter_session=?",(voter,))
   c.commit()
@@ -5785,8 +5822,17 @@ def tallies_available():
  lock=terminal_lock()
  if lock:
   row=stream_session(lock.get("poll_station",""),lock.get("stream",""),lock.get("session_date"))
+  if electronic_cutoff_reached(lock.get("session_date")) and (not row or not row["closed_at"]):
+   try:
+    row,_=sync_local_stream_session(lock)
+   except Exception:
+    app.logger.warning("Closed stream status could not be recovered",exc_info=True)
   if row and row["closed_at"]:
    enriched=dict(lock)
+   if not enriched.get("voting_method") and DATABASE_URL and electronic_cutoff_reached(lock.get("session_date")):
+    central=global_lock_row(lock["session_date"],lock["poll_station"],lock["stream"])
+    if central and central.get("voting_method"):
+     enriched["voting_method"]=central["voting_method"]
    for key in ("county","constituency","ward","poll_station","stream","session_date"):
     if not enriched.get(key):enriched[key]=row[key] or ""
    return True,enriched,row
@@ -10452,6 +10498,78 @@ def inject_report_branding():
   "reset_required": bool(lock and not terminal_active_after_reset(lock)),
   "stream_admin_logged_in": repository_admin_logged_in()
  }
+
+def close_due_electronic_streams():
+ """Close due streams and archive their anonymous totals in one transaction."""
+ init_terminal_lock_db()
+ init_dashboard_db()
+ init_repository_db()
+ init_universal_reset_db()
+ with central_control_db() as conn:
+  guard_reset_writes(conn)
+  with conn.cursor() as cur:
+   cur.execute("""WITH due AS (
+     SELECT l.session_date,l.poll_station,l.stream,
+            l.session_date || 'T19:00:00+03:00' AS cutoff
+     FROM simulation_terminal_locks l
+     WHERE l.closed_at IS NULL AND l.released_at IS NULL
+       AND l.session_date <= (clock_timestamp() AT TIME ZONE 'Africa/Nairobi')::date::text
+       AND clock_timestamp() >= ((l.session_date::date + time '19:00') AT TIME ZONE 'Africa/Nairobi')
+       AND (l.voting_method='electronic' OR (l.voting_method IS NULL AND EXISTS (
+         SELECT 1 FROM simulation_dashboard_vote_events e
+         WHERE e.session_date=l.session_date AND e.poll_station=l.poll_station AND e.stream=l.stream
+       ) AND NOT EXISTS (
+         SELECT 1 FROM simulation_paper_tally_submissions p
+         WHERE p.session_date=l.session_date AND p.poll_station=l.poll_station AND p.stream=l.stream
+       )))
+     ORDER BY l.session_date,l.poll_station,l.stream
+     LIMIT 100 FOR UPDATE OF l SKIP LOCKED
+    )
+    UPDATE simulation_terminal_locks l SET closed_at=d.cutoff,voting_method='electronic'
+    FROM due d WHERE l.session_date=d.session_date AND l.poll_station=d.poll_station AND l.stream=d.stream
+    RETURNING l.session_date,l.poll_station,l.stream,l.closed_at""")
+   closed=cur.fetchall()
+   if closed:
+    # A fresh statement snapshot includes every ballot committed before the
+    # stream rows were locked, even if a cast completed during the UPDATE.
+    cur.execute("""WITH closed AS (
+     SELECT * FROM jsonb_to_recordset(%s::jsonb)
+       AS c(session_date TEXT,poll_station TEXT,stream TEXT,closed_at TEXT)
+    )
+    INSERT INTO simulation_certified_stream_tallies
+      (session_date,election,county,constituency,ward,poll_station,stream,candidate_id,candidate_name,votes,certified_at)
+    SELECT e.session_date,LOWER(e.election),COALESCE(e.county,''),COALESCE(e.constituency,''),COALESCE(e.ward,''),
+           e.poll_station,e.stream,e.candidate_id,MAX(e.candidate_name),COUNT(*),c.closed_at
+    FROM simulation_dashboard_vote_events e JOIN closed c USING (session_date,poll_station,stream)
+    WHERE e.candidate_id <> '__SKIP__'
+    GROUP BY e.session_date,LOWER(e.election),COALESCE(e.county,''),COALESCE(e.constituency,''),COALESCE(e.ward,''),
+             e.poll_station,e.stream,e.candidate_id,c.closed_at
+    ON CONFLICT(session_date,election,county,constituency,ward,poll_station,stream,candidate_id)
+    DO UPDATE SET votes=EXCLUDED.votes,candidate_name=EXCLUDED.candidate_name,certified_at=EXCLUDED.certified_at""",
+                (json.dumps(closed),))
+   count=len(closed)
+  conn.commit()
+ if count:
+  invalidate_repository_cache()
+  invalidate_registered_dashboard_payloads()
+ return count
+
+
+def run_electronic_stream_closer():
+ while True:
+  try:
+   while close_due_electronic_streams()==100:
+    pass
+  except UniversalResetInProgress:
+   pass
+  except Exception:
+   app.logger.exception("Electronic stream closing will retry")
+  time.sleep(10)
+
+
+if DATABASE_URL:
+ threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
+
 
 # Begin warming database + Kobo voter tallies as soon as each Render worker is
 # ready. This work no longer sits on the critical path of a dashboard request.
