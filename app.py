@@ -4913,7 +4913,7 @@ def _persistent_dashboard_snapshot(election):
   local_count=int(c.execute(f"SELECT COUNT(*) FROM demo_votes WHERE LOWER(election) IN ({marks})",aliases).fetchone()[0] or 0)
   c.close()
   if pending:
-   defer_dashboard_sync()
+   sync_unmirrored_votes_to_dashboard()
  except Exception as exc:
   app.logger.warning("%s dashboard mirror sync failed; using local fallback: %s", election, exc)
   return None
