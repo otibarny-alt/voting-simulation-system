@@ -16,7 +16,7 @@ from xml.etree import ElementTree as ET
 from xhtml2pdf import pisa
 from zoneinfo import ZoneInfo
 from itsdangerous import URLSafeSerializer, URLSafeTimedSerializer, BadSignature
-from flask import Flask, render_template, request, redirect, url_for, session, Response, jsonify, send_file, g, stream_with_context, make_response, flash, abort
+from flask import Flask, render_template, request, redirect, url_for, session, Response, jsonify, send_file, g, stream_with_context, make_response, flash, abort, has_request_context
 from markupsafe import escape
 try:
  from whitenoise import WhiteNoise
@@ -415,6 +415,10 @@ def init_party_branding_db():
 
 
 def active_party_brand(force=False):
+ # This admin landing page can render with the current worker's theme even
+ # during a database outage. Its global branding script refreshes separately.
+ if not force and has_request_context() and request.endpoint=="admin_data_files":
+  return dict(_PARTY_BRAND_CACHE["value"])
  now=time.time()
  if not force and now-float(_PARTY_BRAND_CACHE.get("loaded_at") or 0)<10:
   return dict(_PARTY_BRAND_CACHE["value"])
@@ -8618,7 +8622,7 @@ def admin_master_register_schema():
   except Exception as exc:
    app.logger.exception("Master register schema migration failed")
    session["data_files_error"]="Schema migration failed: "+str(exc)
- return redirect(url_for("admin_data_files")+"#master-register-database")
+ return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
 
 
 @app.post("/admin/data-files/master-register/import")
@@ -8635,7 +8639,7 @@ def admin_master_register_import():
   _MASTER_REGISTER_IMPORT_STATE.update(running=True,message="Import queued…",error="",started_at=kenya_now().isoformat(timespec="seconds"))
   threading.Thread(target=import_current_kobo_register_worker,name="master-register-import",daemon=True).start()
   session["data_files_message"]="The Kobo register import has started. Reload this page to see its progress and validation counts."
- return redirect(url_for("admin_data_files")+"#master-register-database")
+ return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
 
 
 @app.post("/admin/data-files/master-register/promote/<batch_id>")
@@ -8652,7 +8656,7 @@ def admin_master_register_promote(batch_id):
   except Exception as exc:
    app.logger.exception("Master register activation failed")
    session["data_files_error"]="Register activation blocked: "+str(exc)
- return redirect(url_for("admin_data_files")+"#master-register-database")
+ return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
 
 
 @app.route("/admin/data-files/terminal-resets",methods=["GET","POST"])
@@ -8830,11 +8834,22 @@ def admin_data_files():
 
  files=[]
  for key,spec in DATA_FILE_SPECS.items():
-  path=managed_data_file(spec["configured"]())
+  configured_name=spec["configured"]()
+  packaged=os.path.join(app.root_path,configured_name)
+  uploaded=os.path.join(DATA_UPLOAD_DIR,os.path.basename(configured_name)) if DATA_UPLOAD_DIR else packaged
+  try:
+   info=os.stat(uploaded)
+  except FileNotFoundError:
+   try:
+    info=os.stat(packaged)
+   except OSError:
+    info=None
+  except OSError:
+   info=None
   files.append({
-   "key":key,"label":spec["label"],"filename":os.path.basename(path),
-   "size":os.path.getsize(path) if os.path.isfile(path) else 0,
-   "modified":datetime.fromtimestamp(os.path.getmtime(path),KENYA_TZ).isoformat(timespec="seconds") if os.path.isfile(path) else "Missing"
+   "key":key,"label":spec["label"],"filename":os.path.basename(configured_name),
+   "size":info.st_size if info else 0,
+   "modified":datetime.fromtimestamp(info.st_mtime,KENYA_TZ).isoformat(timespec="seconds") if info else "Missing"
   })
  # Do not call Kobo while rendering this page. A slow or paginated Kobo media
  # response previously held the whole admin page until Render returned 502.
@@ -8858,9 +8873,10 @@ def admin_data_files():
   except Exception:
    app.logger.exception("Admin closed-stream list could not be loaded")
    closed_streams_error="The central closed-stream list could not be loaded. Reload this page to retry."
+ show_master_batches=request.args.get("view")=="master-batches"
  master_batches=[]
  master_register_error=""
- if master_register.configured():
+ if show_master_batches and master_register.configured():
   try:master_batches=master_register_batches()
   except Exception as exc:
    app.logger.exception("Master register status could not be loaded")
@@ -8871,7 +8887,7 @@ def admin_data_files():
   persistent=bool(DATA_UPLOAD_DIR),voter_verification_base_url=VOTER_VERIFICATION_BASE_URL,
   candidate_portal_base_url=CANDIDATE_PORTAL_BASE_URL,
   show_closed_streams=show_closed_streams,closed_streams=closed_streams,closed_streams_error=closed_streams_error,
-  master_register_configured=master_register.configured(),master_batches=master_batches,
+  master_register_configured=master_register.configured(),show_master_batches=show_master_batches,master_batches=master_batches,
   master_register_error=master_register_error,master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
   phone_backfill_state=dict(_PHONE_BACKFILL_STATE)
  )

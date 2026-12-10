@@ -59,6 +59,9 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="master-action" type="submit" {% if not master_register_configured or master_import_state.running %}disabled{% endif %}>Import Current Kobo CSV</button>
    </form>
   </div>
+  {% if master_register_configured and not show_master_batches %}
+  <p><a class="verification-admin-link" href="{{ url_for('admin_data_files', view='master-batches', _anchor='master-register-database') }}">View Import History</a></p>
+  {% endif %}
   {% if master_batches %}
   <div style="overflow-x:auto"><table class="master-table">
    <thead><tr><th>Started</th><th>File</th><th>Status</th><th>Staged</th><th>Valid</th><th>Rejected</th><th>Active rows</th><th>Action</th></tr></thead>
@@ -68,7 +71,7 @@
     <td>{% if batch.status == 'STAGED' and (batch.rejected_rows or 0) == 0 %}<form method="post" action="{{ url_for('admin_master_register_promote',batch_id=batch.batch_id) }}" onsubmit="return confirm('Activate this validated batch as the master voters register? For a replacement import, records absent from this batch will become inactive.');"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="master-action" type="submit">Activate Register</button></form>{% elif batch.status == 'STAGED' %}<b>Correct rejected rows</b>{% else %}—{% endif %}</td>
    </tr>{% endfor %}</tbody>
   </table></div>
-  {% else %}<div class="closed-stream-empty" style="margin-top:16px">No master-register import batches have been created yet.</div>{% endif %}
+  {% elif show_master_batches and master_register_configured and not master_register_error %}<div class="closed-stream-empty" style="margin-top:16px">No master-register import batches have been created yet.</div>{% endif %}
  </section>
  <section class="data-panel" id="test-phone-backfill">
   <h2>Permanently Fill Missing Test Phone Numbers</h2>
