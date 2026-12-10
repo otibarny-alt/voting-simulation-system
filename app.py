@@ -2935,7 +2935,7 @@ def recover_local_stream_session(lock):
  closed_at=central.get("closed_at") or None
  try:
   precast=authoritative_precast_voter_count(
-   {"poll_station":station,"stream":stream},opened_at)
+   {**dict(central),"poll_station":station,"stream":stream},opened_at)
  except Exception as exc:
   app.logger.warning("Recovered opening pre-cast count unavailable for %s / %s: %s",station,stream,exc)
   precast=0
@@ -3220,7 +3220,7 @@ def authoritative_precast_voter_count(ref,before_opened_at=None):
  if before_opened_at:
   time_clause=" AND recorded_at::timestamptz < %s::timestamptz"
   params.append(str(before_opened_at))
- init_dashboard_db();init_voter_access_db()
+ init_dashboard_db();init_voter_access_db();init_repository_db()
  with central_control_db() as conn:
   with conn.cursor() as cur:
    cur.execute(f"""SELECT COALESCE(MAX(category_total),0) AS voters FROM (
@@ -3246,9 +3246,17 @@ def authoritative_precast_voter_count(ref,before_opened_at=None):
         AND regexp_replace(lower(COALESCE(a.consumed_stream,'')),'[^a-z0-9]+','','g')=%s
         {status_time}""",tuple(status_params))
    status_row=cur.fetchone();status_count=int((status_row or {}).get("voters") or 0)
- return max(event_count,status_count)
+   reconciled_count=0
+   if all(ref.get(key) for key in ("county","constituency","ward")):
+    canonical=dict(ref,session_date=ref.get("session_date") or today_iso())
+    category_totals={}
+    for row in cumulative_electronic_tally(cur,canonical,before_opened_at):
+     election=row["election"]
+     category_totals[election]=category_totals.get(election,0)+int(row["votes"])
+    reconciled_count=max(category_totals.values(),default=0)
+ return max(event_count,status_count,reconciled_count)
 
-def cumulative_electronic_tally(cur,ref):
+def cumulative_electronic_tally(cur,ref,before=None):
  """Reconcile a stream's durable ballots with the last available certification."""
  key=(ref["session_date"],ref["poll_station"],ref["stream"],ref.get("county") or "",
       ref.get("constituency") or "",ref.get("ward") or "")
@@ -3258,6 +3266,7 @@ def cumulative_electronic_tally(cur,ref):
    FROM simulation_certified_stream_tallies t
    WHERE session_date<=%s AND poll_station=%s AND stream=%s
      AND county=%s AND constituency=%s AND ward=%s AND candidate_id<>'__SKIP__'
+     AND (%s::timestamptz IS NULL OR t.certified_at::timestamptz < %s::timestamptz)
      AND NOT EXISTS (
        SELECT 1 FROM simulation_paper_tally_submissions p
        WHERE p.session_date=t.session_date AND p.poll_station=t.poll_station AND p.stream=t.stream
@@ -3270,12 +3279,13 @@ def cumulative_electronic_tally(cur,ref):
      ON b.election=LOWER(e.election) AND b.candidate_id=e.candidate_id
    WHERE e.session_date<=%s AND e.poll_station=%s AND e.stream=%s
      AND e.county=%s AND e.constituency=%s AND e.ward=%s AND e.candidate_id<>'__SKIP__'
+     AND (%s::timestamptz IS NULL OR e.recorded_at::timestamptz < %s::timestamptz)
    GROUP BY LOWER(e.election),e.candidate_id
   )
   SELECT election,0 AS candidate,candidate_id,COALESCE(e.candidate_name,b.candidate_name) AS candidate_name,
          GREATEST(COALESCE(e.total,0),COALESCE(b.votes,0)+COALESCE(e.newer,0)) AS votes
   FROM events e FULL JOIN baseline b USING(election,candidate_id)
-  ORDER BY election,candidate_id""",(*key,*key))
+  ORDER BY election,candidate_id""",(*key,before,before,*key,before,before))
  return cur.fetchall()
 
 
@@ -3723,7 +3733,9 @@ def open_stream():
  try:
   c=con()
   local_precast=c.execute("SELECT COUNT(DISTINCT voter_session) n FROM demo_votes WHERE poll_station=? AND stream=?",(ps,st)).fetchone()["n"]
-  precast=max(int(local_precast or 0),authoritative_precast_voter_count({"poll_station":ps,"stream":st}))
+  precast=max(int(local_precast or 0),authoritative_precast_voter_count({
+   **{key:str(agent.get(key) or "").strip() for key in ("county","constituency","ward")},
+   "poll_station":ps,"stream":st,"session_date":today_iso()}))
  except Exception as exc:
   app.logger.exception("Could not complete pre-cast check for %s / %s",ps,st)
   return render_template(
@@ -4166,6 +4178,22 @@ def opening_report_agent_rows(geo,catalog,party_code=None):
  return positions
 
 
+def reconcile_opening_report_count(row):
+ """Repair a stored opening snapshot using evidence dated before opening."""
+ snapshot=dict(row)
+ if not DATABASE_URL or not snapshot.get("opened_at"):
+  return snapshot
+ try:
+  verified=authoritative_precast_voter_count(snapshot,snapshot["opened_at"])
+  saved=snapshot.get("opening_precast_voters")
+  count=max(int(saved or 0),verified)
+ except Exception:
+  app.logger.exception("Could not reconcile pre-existing votes at opening")
+  return snapshot
+ snapshot.update(opening_precast_voters=count,opening_zero_votes=int(count==0))
+ return snapshot
+
+
 @app.get("/stream/report")
 def stream_report():
  ps=request.args.get("poll_station","").strip(); st=request.args.get("stream","").strip()
@@ -4178,15 +4206,7 @@ def stream_report():
  report_date=report_lock.get("session_date") if assigned else None
  row=stream_session(ps,st,report_date)
  if not row:return redirect(url_for("stream_control",poll_station=ps,stream=st))
- if row["opening_precast_voters"] is None:
-  try:
-   precast=authoritative_precast_voter_count(
-    {"poll_station":ps,"stream":st},row["opened_at"])
-   c=con();c.execute("""UPDATE stream_sessions SET opening_precast_voters=?,opening_zero_votes=?
-                         WHERE id=?""",(precast,1 if precast==0 else 0,row["id"]));c.commit();c.close()
-   row=stream_session(ps,st,report_date)
-  except Exception:
-   app.logger.exception("Could not backfill opening pre-cast count for %s / %s",ps,st)
+ row=reconcile_opening_report_count(row)
 
  geo={
   "county":row["county"] or "",
@@ -10342,7 +10362,7 @@ def deposit_opening_report_snapshot(snapshot):
   app.logger.warning("Candidate catalogue unavailable while depositing opening report: %s",exc)
   catalog={k:[] for k,_,_ in ELECTIONS}
  position_rows=opening_report_agent_rows(geo,catalog,party_code)
- pdf=render_opening_report_pdf(snapshot,position_rows)
+ pdf=render_opening_report_pdf(reconcile_opening_report_count(snapshot),position_rows)
  safe=lambda value:re.sub(r"[^A-Za-z0-9_-]+","_",str(value or "")).strip("_") or "unknown"
  filename=(f"{party_code}_Opening_Report_{safe(snapshot.get('county'))}_{safe(snapshot.get('constituency'))}_"
            f"{safe(snapshot.get('ward'))}_{safe(snapshot.get('poll_station'))}_{safe(snapshot.get('stream'))}.pdf")
@@ -10420,7 +10440,7 @@ def email_opening_report():
   catalog={k:[] for k,_,_ in ELECTIONS}
  position_rows=opening_report_agent_rows(geo,catalog)
  try:
-  pdf_bytes=render_opening_report_pdf(row,position_rows)
+  pdf_bytes=render_opening_report_pdf(reconcile_opening_report_count(row),position_rows)
  except Exception as exc:
   app.logger.exception("Opening report PDF generation failed")
   return jsonify({"ok":False,"error":f"The opening report PDF could not be prepared ({exc.__class__.__name__})."}),500
