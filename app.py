@@ -16,7 +16,7 @@ from xml.etree import ElementTree as ET
 from xhtml2pdf import pisa
 from zoneinfo import ZoneInfo
 from itsdangerous import URLSafeSerializer, URLSafeTimedSerializer, BadSignature
-from flask import Flask, render_template, request, redirect, url_for, session, Response, jsonify, send_file, g, stream_with_context, make_response, flash, abort, has_request_context
+from flask import Flask, render_template, request, redirect, url_for, session, Response, jsonify, send_file, g, stream_with_context, make_response, flash, abort
 from markupsafe import escape
 try:
  from whitenoise import WhiteNoise
@@ -415,10 +415,6 @@ def init_party_branding_db():
 
 
 def active_party_brand(force=False):
- # This admin landing page can render with the current worker's theme even
- # during a database outage. Its global branding script refreshes separately.
- if not force and has_request_context() and request.endpoint=="admin_data_files":
-  return dict(_PARTY_BRAND_CACHE["value"])
  now=time.time()
  if not force and now-float(_PARTY_BRAND_CACHE.get("loaded_at") or 0)<10:
   return dict(_PARTY_BRAND_CACHE["value"])
@@ -3590,10 +3586,6 @@ def stream_control():
   and current_lock.get("stream")==row["stream"]
  )
 
- is_admin=repository_admin_logged_in()
- if is_admin and not session.get("data_files_csrf"):
-  session["data_files_csrf"]=secrets.token_urlsafe(32)
-
  return render_template(
   "stream_control.html",
   row=row,poll_station=ps,stream=st,
@@ -3604,7 +3596,7 @@ def stream_control():
   can_close_now=official_close_reached(),
   official_close_time=close_time_message(),
   owns_current_stream=owns_current,
-  stream_admin_logged_in=is_admin,
+  stream_admin_logged_in=repository_admin_logged_in(),
   agent_access=current_agent_access(),
   error=recovery_error,
   reopened_notice=session.pop("stream_reopened_notice","") or session.pop("terminal_reset_notice","")
@@ -3612,38 +3604,66 @@ def stream_control():
 
 @app.post("/stream/admin-reopen")
 def admin_reopen_stream():
- admin_page=url_for("admin_data_files",view="closed-streams",_anchor="closed-stream-administration")
  if not repository_admin_logged_in():
-  return redirect(url_for("repository_admin_login",next=admin_page))
-
- token=session.get("data_files_csrf")
- if not token or not hmac.compare_digest(request.form.get("csrf_token",""),token):
-  session["data_files_error"]="Security token expired. Reload the page and try again."
-  return redirect(admin_page)
+  ps=(request.form.get("poll_station") or "").strip()
+  st=(request.form.get("stream") or "").strip()
+  nxt=url_for("stream_control",poll_station=ps,stream=st)
+  return redirect(url_for("repository_admin_login",next=nxt))
 
  ps=(request.form.get("poll_station") or "").strip()
  st=(request.form.get("stream") or "").strip()
- session_date=(request.form.get("session_date") or "").strip() or today_iso()
+ requested_session_date=(request.form.get("session_date") or "").strip()
  if not ps or not st:
-  return redirect(admin_page)
+  return redirect(url_for("stream_control"))
 
- lock_data={"session_date":session_date,"poll_station":ps,"stream":st}
+ row=stream_session(ps,st,requested_session_date or None)
+ session_date=str(row["session_date"] or today_iso()) if row else today_iso()
+ if requested_session_date:session_date=requested_session_date
+ central=global_lock_row(session_date,ps,st) if DATABASE_URL else None
+ if row is None and central:
+  try:
+   row=recover_local_stream_session({
+    "session_date":session_date,"poll_station":ps,"stream":st,
+    "county":central.get("county") or "","constituency":central.get("constituency") or "",
+    "ward":central.get("ward") or "","poll_station_code":central.get("poll_station_code") or ""
+   })
+  except Exception as exc:
+   app.logger.warning("Admin reopen local-state recovery deferred: %s",exc)
+ if not row or not row["closed_at"] or not central or not central.get("closed_at"):
+  return render_template(
+   "stream_control.html",row=row,poll_station=ps,stream=st,
+   open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
+   report_header_image_url=REPORT_HEADER_IMAGE_URL,
+   error="ADMIN REOPEN BLOCKED: this stream is not recorded as formally closed in both the local and central training records.",
+   can_close_now=official_close_reached(),official_close_time=close_time_message(),
+   owns_current_stream=False,stream_admin_logged_in=True
+  )
+
+ lock_data={
+  "session_date":session_date,
+  "county":central.get("county") or row["county"] or "",
+  "constituency":central.get("constituency") or row["constituency"] or "",
+  "ward":central.get("ward") or row["ward"] or "",
+  "poll_station":ps,"stream":st,
+  "poll_station_code":central.get("poll_station_code") or row["poll_station_code"] or ""
+ }
  try:
   if not admin_reopen_global_stream(lock_data):
-   raise ValueError("The central record does not show this stream as formally closed for the selected date.")
- except ValueError as exc:
-  session["data_files_error"]=f"ADMIN REOPEN FAILED: {exc}"
-  return redirect(admin_page)
- except Exception:
-  app.logger.exception("Central stream reopen failed for %s / %s",ps,st)
-  session["data_files_error"]="ADMIN REOPEN FAILED: The central stream database could not confirm the change."
-  return redirect(admin_page)
+   raise RuntimeError("central closed-stream record could not be reopened")
+ except Exception as exc:
+  return render_template(
+   "stream_control.html",row=row,poll_station=ps,stream=st,
+   open_time=VOTING_OPEN_TIME,close_time=VOTING_CLOSE_TIME,
+   report_header_image_url=REPORT_HEADER_IMAGE_URL,
+   error=f"ADMIN REOPEN FAILED: {exc}",
+   can_close_now=False,official_close_time=close_time_message(),
+   owns_current_stream=False,stream_admin_logged_in=True
+  )
 
- # The central reopen is committed. Refresh any local copy if present.
- try:
-  sync_local_stream_session(lock_data)
- except Exception:
-  app.logger.exception("Local stream sync deferred after reopen for %s / %s",ps,st)
+ # Preserve every existing simulated vote; only reopen the stream status.
+ c=con()
+ c.execute("UPDATE stream_sessions SET closed_at=NULL WHERE id=?",(row["id"],))
+ c.commit(); c.close()
 
  # Keep the last published PDFs until a new close is successfully deposited.
  try:
@@ -3651,11 +3671,7 @@ def admin_reopen_stream():
  except Exception as exc:
   app.logger.warning("Could not unlock paper tallies during reopen: %s",exc)
 
- notice=f"ADMIN REOPEN COMPLETE: {ps} / {st} is open again. Existing votes were preserved."
- if request.form.get("from_admin_data_files"):
-  session["data_files_message"]=notice
- else:
-  session["stream_reopened_notice"]=notice
+ session["stream_reopened_notice"]="ADMIN REOPEN COMPLETE: this training stream is open again. Existing votes were preserved and new eligible voters may continue."
  session.pop("post_reset_new_stream_locked",None)
  session.pop("awaiting_new_stream_after_reset",None)
  session.pop("terminal_reset_completed",None)
@@ -3664,9 +3680,8 @@ def admin_reopen_stream():
                _WOMAN_REP_DASHBOARD_CACHE,_MNA_DASHBOARD_CACHE,_MCA_DASHBOARD_CACHE):
   cache["payload"]=None
 
- if request.form.get("from_admin_data_files"):
-  return redirect(admin_page)
- return redirect(url_for("stream_control",poll_station=ps,stream=st))
+ resp=redirect(url_for("stream_control",poll_station=ps,stream=st))
+ return resp
 
 @app.post("/stream/open")
 @agent_access_required
@@ -8622,7 +8637,7 @@ def admin_master_register_schema():
   except Exception as exc:
    app.logger.exception("Master register schema migration failed")
    session["data_files_error"]="Schema migration failed: "+str(exc)
- return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
+ return redirect(url_for("admin_data_files")+"#master-register-database")
 
 
 @app.post("/admin/data-files/master-register/import")
@@ -8639,7 +8654,7 @@ def admin_master_register_import():
   _MASTER_REGISTER_IMPORT_STATE.update(running=True,message="Import queued…",error="",started_at=kenya_now().isoformat(timespec="seconds"))
   threading.Thread(target=import_current_kobo_register_worker,name="master-register-import",daemon=True).start()
   session["data_files_message"]="The Kobo register import has started. Reload this page to see its progress and validation counts."
- return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
+ return redirect(url_for("admin_data_files")+"#master-register-database")
 
 
 @app.post("/admin/data-files/master-register/promote/<batch_id>")
@@ -8656,7 +8671,7 @@ def admin_master_register_promote(batch_id):
   except Exception as exc:
    app.logger.exception("Master register activation failed")
    session["data_files_error"]="Register activation blocked: "+str(exc)
- return redirect(url_for("admin_data_files",view="master-batches",_anchor="master-register-database"))
+ return redirect(url_for("admin_data_files")+"#master-register-database")
 
 
 @app.route("/admin/data-files/terminal-resets",methods=["GET","POST"])
@@ -8834,22 +8849,11 @@ def admin_data_files():
 
  files=[]
  for key,spec in DATA_FILE_SPECS.items():
-  configured_name=spec["configured"]()
-  packaged=os.path.join(app.root_path,configured_name)
-  uploaded=os.path.join(DATA_UPLOAD_DIR,os.path.basename(configured_name)) if DATA_UPLOAD_DIR else packaged
-  try:
-   info=os.stat(uploaded)
-  except FileNotFoundError:
-   try:
-    info=os.stat(packaged)
-   except OSError:
-    info=None
-  except OSError:
-   info=None
+  path=managed_data_file(spec["configured"]())
   files.append({
-   "key":key,"label":spec["label"],"filename":os.path.basename(configured_name),
-   "size":info.st_size if info else 0,
-   "modified":datetime.fromtimestamp(info.st_mtime,KENYA_TZ).isoformat(timespec="seconds") if info else "Missing"
+   "key":key,"label":spec["label"],"filename":os.path.basename(path),
+   "size":os.path.getsize(path) if os.path.isfile(path) else 0,
+   "modified":datetime.fromtimestamp(os.path.getmtime(path),KENYA_TZ).isoformat(timespec="seconds") if os.path.isfile(path) else "Missing"
   })
  # Do not call Kobo while rendering this page. A slow or paginated Kobo media
  # response previously held the whole admin page until Render returned 502.
@@ -8859,24 +8863,28 @@ def admin_data_files():
   "filename":MEMBERSHIP_CSV_FILENAME,"size":0,
   "modified":"Live details are checked only when an action is requested", "remote":True,
  })
- show_closed_streams=request.args.get("view")=="closed-streams"
  closed_streams=[]
  closed_streams_error=""
- if show_closed_streams:
+ try:
+  # This is a display-only query. Do not run con() schema maintenance or wait
+  # 30 seconds behind an active vote/report transaction while loading admin.
+  c=sqlite3.connect(DB,timeout=1)
+  c.row_factory=sqlite3.Row
+  c.execute("PRAGMA busy_timeout=1000")
   try:
-   with central_control_db() as conn, conn.cursor() as cur:
-    cur.execute("""SELECT session_date,county,poll_station,stream,closed_at
-                   FROM simulation_terminal_locks
-                   WHERE closed_at IS NOT NULL
-                   ORDER BY closed_at DESC,poll_station,stream""")
-    closed_streams=cur.fetchall()
-  except Exception:
-   app.logger.exception("Admin closed-stream list could not be loaded")
-   closed_streams_error="The central closed-stream list could not be loaded. Reload this page to retry."
- show_master_batches=request.args.get("view")=="master-batches"
+   closed_streams=c.execute("""SELECT session_date,county,constituency,ward,
+                                      poll_station,stream,closed_at
+                               FROM stream_sessions
+                               WHERE closed_at IS NOT NULL
+                               ORDER BY closed_at DESC,poll_station,stream""").fetchall()
+  finally:
+   c.close()
+ except Exception as exc:
+  app.logger.exception("Admin closed-stream list could not be loaded")
+  closed_streams_error="Closed voting streams could not be loaded: "+str(exc)
  master_batches=[]
  master_register_error=""
- if show_master_batches and master_register.configured():
+ if master_register.configured():
   try:master_batches=master_register_batches()
   except Exception as exc:
    app.logger.exception("Master register status could not be loaded")
@@ -8886,8 +8894,8 @@ def admin_data_files():
   message=session.pop("data_files_message",None),error=session.pop("data_files_error",None),
   persistent=bool(DATA_UPLOAD_DIR),voter_verification_base_url=VOTER_VERIFICATION_BASE_URL,
   candidate_portal_base_url=CANDIDATE_PORTAL_BASE_URL,
-  show_closed_streams=show_closed_streams,closed_streams=closed_streams,closed_streams_error=closed_streams_error,
-  master_register_configured=master_register.configured(),show_master_batches=show_master_batches,master_batches=master_batches,
+  closed_streams=closed_streams,closed_streams_error=closed_streams_error,
+  master_register_configured=master_register.configured(),master_batches=master_batches,
   master_register_error=master_register_error,master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
   phone_backfill_state=dict(_PHONE_BACKFILL_STATE)
  )
