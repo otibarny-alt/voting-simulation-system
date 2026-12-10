@@ -1343,7 +1343,20 @@ def init_repository_db():
     cur.execute("ALTER TABLE simulation_opening_pdf_reports ADD COLUMN IF NOT EXISTS party_code TEXT NOT NULL DEFAULT 'ODM'")
     cur.execute("UPDATE simulation_opening_pdf_reports SET party_code='ODM' WHERE party_code IS NULL OR party_code NOT IN ('ODM','UDA')")
     cur.execute("DROP INDEX IF EXISTS uq_sim_opening_pdf_full_geo")
-    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_opening_pdf_party_full_geo ON simulation_opening_pdf_reports(party_code,session_date,county,constituency,ward,poll_station,stream)")
+    cur.execute("ALTER TABLE simulation_opening_pdf_reports ADD COLUMN IF NOT EXISTS withdrawn BOOLEAN NOT NULL DEFAULT FALSE")
+    cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uq_sim_opening_pdf_stream_opening
+                   ON simulation_opening_pdf_reports(party_code,session_date,county,constituency,ward,poll_station,stream,opened_at)""")
+    cur.execute("DROP INDEX IF EXISTS uq_sim_opening_pdf_party_full_geo")
+    cur.execute("""CREATE OR REPLACE VIEW simulation_opening_pdf_report_versions AS
+                   SELECT id,party_code,session_date,county,constituency,ward,poll_station,stream,
+                          opened_at,deposited_at,filename,withdrawn,
+                          ROW_NUMBER() OVER (
+                           PARTITION BY party_code,UPPER(TRIM(county)),UPPER(TRIM(constituency)),
+                                        UPPER(TRIM(ward)),UPPER(TRIM(poll_station)),UPPER(TRIM(stream))
+                           ORDER BY NULLIF(opened_at,'')::timestamptz DESC NULLS LAST,
+                                    session_date DESC,deposited_at DESC,id DESC
+                          ) AS version_rank
+                   FROM simulation_opening_pdf_reports""")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_opening_pdf_party ON simulation_opening_pdf_reports(party_code,deposited_at DESC,id DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_opening_pdf_deposited ON simulation_opening_pdf_reports(deposited_at DESC,id DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_opening_pdf_geo ON simulation_opening_pdf_reports(county,constituency,ward,poll_station,stream)")
@@ -10005,18 +10018,19 @@ def report_repository():
  resp.headers['Cache-Control']='private, max-age=15'
  return resp
 
-def opening_repository_data(filters,page=1,per_page=50):
+def opening_repository_data(filters,page=1,per_page=50,history=False):
  """Return paginated opening certificates and cascading filter choices."""
  init_repository_db()
  party_code=requested_report_party(filters.get("party_code"))
- where=[];params=[]
+ version_condition="version_rank>1" if history else "version_rank=1"
+ where=[version_condition,"NOT withdrawn"];params=[]
  if party_code!="ALL":
   where.append("party_code=%s");params.append(party_code)
  for key in ("county","constituency","ward","poll_station","stream"):
   value=(filters.get(key) or "").strip()
   if value:
    where.append(f"{key}=%s");params.append(value)
- base=(" WHERE "+" AND ".join(where)) if where else ""
+ base=" WHERE "+" AND ".join(where)
  offset=(page-1)*per_page
  choices={"counties":[],"constituencies":[],"wards":[],"stations":[],"streams":[]}
  specs=[("counties","county",()),("constituencies","constituency",("county",)),
@@ -10025,23 +10039,23 @@ def opening_repository_data(filters,page=1,per_page=50):
         ("streams","stream",("county","constituency","ward","poll_station"))]
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_opening_pdf_reports{base}",params)
+   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_opening_pdf_report_versions{base}",params)
    total=int(cur.fetchone()["n"] or 0)
    cur.execute(f"""SELECT id,party_code,session_date,county,constituency,ward,poll_station,stream,
                     opened_at,deposited_at,filename
-                   FROM simulation_opening_pdf_reports{base}
+                   FROM simulation_opening_pdf_report_versions{base}
                    ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
    rows=cur.fetchall()
    for output,column,parents in specs:
-    choice_where=[];choice_params=[]
+    choice_where=[version_condition,"NOT withdrawn"];choice_params=[]
     if party_code!="ALL":
      choice_where.append("party_code=%s");choice_params.append(party_code)
     for parent in parents:
      value=(filters.get(parent) or "").strip()
      if value:
       choice_where.append(f"{parent}=%s");choice_params.append(value)
-    clause=(" WHERE "+" AND ".join(choice_where)+" AND ") if choice_where else " WHERE "
-    cur.execute(f"SELECT DISTINCT {column} AS value FROM simulation_opening_pdf_reports{clause}COALESCE({column},'')<>'' ORDER BY {column}",choice_params)
+    clause=" WHERE "+" AND ".join(choice_where)+" AND "
+    cur.execute(f"SELECT DISTINCT {column} AS value FROM simulation_opening_pdf_report_versions{clause}COALESCE({column},'')<>'' ORDER BY {column}",choice_params)
     choices[output]=[item["value"] for item in cur.fetchall()]
  return rows,total,choices
 
@@ -10051,6 +10065,7 @@ def opening_report_repository():
   return redirect(url_for("repository_admin_login",next=request.full_path))
  filters={key:(request.args.get(key) or "").strip() for key in ("county","constituency","ward","poll_station","stream")}
  filters["party_code"]=requested_report_party()
+ history=request.args.get("view")=="history"
  try:page=max(1,int(request.args.get("page","1")))
  except Exception:page=1
  per_page=50;rows=[];total=0;pages=1;error=""
@@ -10059,18 +10074,18 @@ def opening_report_repository():
   error="Central opening-report repository requires DATABASE_URL (shared PostgreSQL)."
  else:
   try:
-   rows,total,choices=opening_repository_data(filters,page,per_page)
+   rows,total,choices=opening_repository_data(filters,page,per_page,history=history)
    pages=max(1,(total+per_page-1)//per_page)
    if page>pages:
-    page=pages;rows,total,choices=opening_repository_data(filters,page,per_page)
+    page=pages;rows,total,choices=opening_repository_data(filters,page,per_page,history=history)
   except Exception:
    app.logger.exception("Opening report repository could not be loaded")
    error="The opening report database is temporarily unavailable. Please retry shortly."
- response=app.make_response(render_template("opening_report_repository.html",rows=rows,total=total,
+ response=app.make_response(render_template("opening_report_repository.html",rows=rows,total=total,history=history,
   page=page,pages=pages,per_page=per_page,filters=filters,error=error,is_admin=repository_admin_logged_in(),
   counties=choices["counties"],constituencies=choices["constituencies"],wards=choices["wards"],
   stations=choices["stations"],streams=choices["streams"]))
- response.headers["Cache-Control"]="private, max-age=10"
+ response.headers["Cache-Control"]="private, no-store"
  return response
 
 @app.get("/opening-report-repository/pdf/<int:report_id>")
@@ -10081,7 +10096,7 @@ def opening_repository_pdf(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute("SELECT filename,pdf_data FROM simulation_opening_pdf_reports WHERE id=%s",(report_id,));row=cur.fetchone()
+   cur.execute("SELECT filename,pdf_data FROM simulation_opening_pdf_reports WHERE id=%s AND NOT withdrawn",(report_id,));row=cur.fetchone()
  if not row:return Response("Opening report not found",status=404)
  data=bytes(row["pdf_data"])
  return Response(data,mimetype="application/pdf",headers={"Content-Disposition":f'inline; filename="{row["filename"]}"',"Content-Length":str(len(data)),"Cache-Control":"private, max-age=3600"})
@@ -10094,7 +10109,7 @@ def opening_repository_download(report_id):
  init_repository_db()
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute("SELECT filename,pdf_data FROM simulation_opening_pdf_reports WHERE id=%s",(report_id,));row=cur.fetchone()
+   cur.execute("SELECT filename,pdf_data FROM simulation_opening_pdf_reports WHERE id=%s AND NOT withdrawn",(report_id,));row=cur.fetchone()
  if not row:return Response("Opening report not found",status=404)
  data=bytes(row["pdf_data"])
  return Response(data,mimetype="application/pdf",headers={"Content-Disposition":f'attachment; filename="{row["filename"]}"',"Content-Length":str(len(data)),"Cache-Control":"private, max-age=3600"})
@@ -10149,7 +10164,7 @@ def opening_repository_email(report_id):
  with repository_db() as conn:
   with conn.cursor() as cur:
    cur.execute("""SELECT filename,pdf_data,party_code,county,constituency,ward,poll_station,stream
-                  FROM simulation_opening_pdf_reports WHERE id=%s""",(report_id,))
+                  FROM simulation_opening_pdf_reports WHERE id=%s AND NOT withdrawn""",(report_id,))
    row=cur.fetchone()
  if not row:return jsonify({"ok":False,"error":"Opening report not found."}),404
  area=" / ".join(str(row.get(key) or "") for key in ("county","constituency","ward","poll_station","stream"))
@@ -10163,9 +10178,9 @@ def opening_repository_delete(report_id):
  if not DATABASE_URL:return Response("Repository unavailable",status=503)
  init_repository_db()
  with repository_db() as conn:
-  with conn.cursor() as cur:cur.execute("DELETE FROM simulation_opening_pdf_reports WHERE id=%s",(report_id,))
+  with conn.cursor() as cur:cur.execute("UPDATE simulation_opening_pdf_reports SET withdrawn=TRUE,pdf_data=decode('', 'hex') WHERE id=%s",(report_id,))
   conn.commit()
- return redirect(url_for("opening_report_repository"))
+ return redirect(url_for("opening_report_repository",view="history" if request.form.get("view")=="history" else None))
 
 @app.get("/report-repository/<election>")
 def report_repository_category(election):
@@ -10383,10 +10398,11 @@ def deposit_opening_report_snapshot(snapshot):
                    party_code,session_date,county,constituency,ward,poll_station,stream,
                    opened_at,deposited_at,filename,pdf_data)
                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                  ON CONFLICT(party_code,session_date,county,constituency,ward,poll_station,stream)
-                  DO UPDATE SET opened_at=EXCLUDED.opened_at,
+                  ON CONFLICT(party_code,session_date,county,constituency,ward,poll_station,stream,opened_at)
+                  DO UPDATE SET
                     deposited_at=EXCLUDED.deposited_at,filename=EXCLUDED.filename,
-                    pdf_data=EXCLUDED.pdf_data""",
+                    pdf_data=EXCLUDED.pdf_data
+                  WHERE NOT simulation_opening_pdf_reports.withdrawn""",
                (party_code,snapshot.get("session_date") or today_iso(),geo["county"],geo["constituency"],geo["ward"],
                 geo["poll_station"],geo["stream"],snapshot.get("opened_at") or "",deposited_at,
                 filename,psycopg.Binary(pdf)))
@@ -10398,7 +10414,7 @@ def defer_opening_report_deposit(snapshot):
  snapshot=dict(snapshot or {})
  snapshot.setdefault("party_code",active_report_party_code())
  key=tuple(str(snapshot.get(name) or "") for name in (
-  "party_code","session_date","county","constituency","ward","poll_station","stream"
+  "party_code","session_date","county","constituency","ward","poll_station","stream","opened_at"
  ))
  if not snapshot.get("poll_station") or not snapshot.get("stream"):
   return False
