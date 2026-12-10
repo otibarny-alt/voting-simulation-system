@@ -4,7 +4,7 @@ services:
     env: python
     healthCheckPath: /healthz
     buildCommand: pip install -r requirements.txt && python -m whitenoise.compress static
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120 --keep-alive 5 --max-requests 30 --max-requests-jitter 5
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 120 --keep-alive 5 --max-requests 30 --max-requests-jitter 5
     envVars:
       - key: MASTER_REGISTER_DATABASE_URL
         sync: false

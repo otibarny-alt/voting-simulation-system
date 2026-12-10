@@ -1,5 +1,5 @@
 # V23.93: protected full clean-test reset across voting and candidate services.
-import os, sys, sqlite3, csv, json, re, hmac, secrets, hashlib, smtplib, threading, time, shutil, tempfile, copy, gc, uuid
+import os, sqlite3, csv, json, re, hmac, secrets, hashlib, smtplib, threading, time, shutil, tempfile, copy, gc, uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import psycopg
@@ -32,7 +32,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from PIL import Image as PILImage
 from pypdf import PdfReader, PdfWriter
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 import master_register as master_register
 import import_master_register as master_register_import
 
@@ -281,9 +281,9 @@ def reset_session_preserving_terminal():
  session.permanent=True
 
 
-def pulse_terminal_lease(action="active", *, terminal=None):
+def pulse_terminal_lease(action="active"):
  """Refresh or release the verifier-side voting-terminal reservation."""
- data=session.get("voting_agent") if terminal is None else terminal
+ data=session.get("voting_agent")
  if not isinstance(data,dict):
   return False
  terminal_id=str(data.get("agent_id") or "").strip()
@@ -304,10 +304,6 @@ def pulse_terminal_lease(action="active", *, terminal=None):
    error_message=str((response.json() or {}).get("error") or "").strip()
   except (ValueError,TypeError):
    error_message=""
-  # Only an explicit terminal conflict can invalidate a signed-in device.
-  if response.status_code!=409 or not error_message:
-   app.logger.warning("Verification lease service returned HTTP %s",response.status_code)
-   return None
   if "Verification Terminal for this station is not logged in" in error_message:
    session["terminal_pause_reason"]="entrance_terminal_offline"
    session["terminal_pause_message"]=(
@@ -392,16 +388,14 @@ def inject_voting_agent_access():
  return {"agent_access":current_agent_access(),"party_brand":dict(_PARTY_BRAND_CACHE["value"])}
 
 
-def managed_data_file(configured_name, *, seed=True):
+def managed_data_file(configured_name):
  """Resolve a CSV from persistent upload storage, seeding it from the build."""
  configured_name=str(configured_name or "").strip()
  packaged=configured_name if os.path.isabs(configured_name) else os.path.join(app.root_path,configured_name)
  if not DATA_UPLOAD_DIR:
   return packaged
- target=os.path.join(DATA_UPLOAD_DIR,os.path.basename(configured_name))
- if not seed:
-  return target if os.path.isfile(target) else packaged
  os.makedirs(DATA_UPLOAD_DIR,exist_ok=True)
+ target=os.path.join(DATA_UPLOAD_DIR,os.path.basename(configured_name))
  if not os.path.exists(target) and os.path.isfile(packaged):
   shutil.copy2(packaged,target)
  return target
@@ -508,11 +502,11 @@ def system_unavailable_v23_213():
 @app.get("/service-worker-v23-213.js")
 def service_worker_v23_213():
  """Replace upstream 502/503/504 navigation responses with a cached recovery UI."""
- script=r'''const CACHE="odm-terminal-fallback-v23-213-recovery2";
+ script=r'''const CACHE="odm-terminal-fallback-v23-213-fast";
 const FALLBACK="/system-unavailable-v23-213";
 const PRECACHE=[FALLBACK];
 self.addEventListener("install",event=>{
- event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(PRECACHE.map(url=>new Request(url,{cache:"reload"})))).then(()=>self.skipWaiting()));
+ event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(PRECACHE)).then(()=>self.skipWaiting()));
 });
 self.addEventListener("activate",event=>{
  event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(key=>key.startsWith("odm-terminal-fallback-")&&key!==CACHE).map(key=>caches.delete(key)))).then(()=>self.clients.claim()));
@@ -674,24 +668,22 @@ def agent_access():
       nonce TEXT PRIMARY KEY,agent_id TEXT NOT NULL,used_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
     cur.execute("INSERT INTO simulation_agent_handoffs(nonce,agent_id) VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING nonce",
                 (str(payload["nonce"]),str(payload["agent_id"])))
-    if not cur.fetchone():
-     return Response("This Voting Terminal access link has already been used. Return to the Voting Terminal login and try again.",status=403)
-    lease_status=pulse_terminal_lease("active",terminal=payload)
-    if lease_status is not True:
-     conn.rollback()
-     if lease_status is None:
-      return Response("Verification is temporarily unreachable. Retry this page to complete the same sign-in.",status=503)
-     return Response("The Voting Terminal reservation could not be confirmed. Check the Entrance Verification Terminal and retry.",status=409)
+    accepted=cur.fetchone()
    conn.commit()
- except Exception:
+ except Exception as exc:
   app.logger.exception("Could not consume agent handoff")
   return render_template("terminal_database_unavailable.html",
    voter_verification_base_url=VOTER_VERIFICATION_BASE_URL),503
+ if not accepted:
+  return Response("This Voting Terminal access link has already been used. Return to the Voting Terminal login and try again.",status=403)
  session["voting_agent"]={k:str(payload.get(k) or "").strip() for k in (
   "agent_id","agent_name","terminal_role","terminal_session_token","county","constituency","ward","poll_station","poll_station_code","stream","voting_method","election_id"
  )}
  session["voting_agent"]["authenticated_at"]=time.time()
  session.permanent=True
+ if not pulse_terminal_lease("active"):
+  session.pop("voting_agent",None)
+  return Response("The Voting Terminal reservation could not be confirmed. Return to the Voting Terminal login and try again.",status=409)
  session["terminal_lease_checked_at"]=time.time()
  response=redirect(url_for("stream_control"))
  return set_voting_terminal_access_cookie(response,session["voting_agent"])
@@ -2335,7 +2327,7 @@ def refresh_registered_tallies_background(load_saved=False):
 def authoritative_registered_total():
  """Return unique active database voters plus Kobo-only members."""
  if not _REGISTERED_TOTAL_CACHE.get("breakdown"):
-  refresh_registered_tallies_background(load_saved=True)
+  refresh_registered_tallies_background()
  return int(_REGISTERED_TOTAL_CACHE.get("value") or 0)
 
 def to_int(v):
@@ -5034,7 +5026,7 @@ def dashboard_registered_metadata():
  # Cold Render workers begin loading the two registers immediately. Dashboard
  # requests use the last good tally while that refresh runs.
  if not _REGISTERED_TOTAL_CACHE.get("breakdown"):
-  refresh_registered_tallies_background(load_saved=True)
+  refresh_registered_tallies_background()
  return {
   "registered_voters_source":"postgresql_master_register_plus_kobo_membership_csv" if master_register.configured() else "kobo_membership_registration_csv",
   "registered_voter_breakdown":list(_REGISTERED_TOTAL_CACHE.get("breakdown") or []),
@@ -6558,19 +6550,13 @@ def repository_category_rows(election,filters,page=1,per_page=50,history=False):
  base=' AND '.join(where)
  with repository_db() as conn:
   with conn.cursor() as cur:
-   cur.execute(f"""WITH matches AS MATERIALIZED (
-    SELECT id,party_code,session_date,election,election_title,county,constituency,ward,
-           poll_station,stream,closed_at,deposited_at,filename
+   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_pdf_report_versions WHERE {base}",params)
+   total=int(cur.fetchone()['n'])
+   cur.execute(f"""SELECT id,party_code,session_date,election,election_title,county,constituency,ward,poll_station,stream,closed_at,deposited_at,filename
     FROM simulation_pdf_report_versions WHERE {base}
-   ), page_rows AS (
-    SELECT * FROM matches ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s
-   )
-   SELECT (SELECT COUNT(*) FROM matches) AS total,
-          (SELECT jsonb_agg(page_rows ORDER BY deposited_at DESC,id DESC) FROM page_rows) AS rows
-   """,params+[per_page,offset])
-   data=cur.fetchone()
- return data["rows"] or [],data["total"]
-
+    ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
+   rows=cur.fetchall()
+ return rows,total
 
 def certify_stream_tally(ref,election):
  """Persist the anonymous machine-readable tally represented by a stream PDF."""
@@ -8509,16 +8495,15 @@ def hold_reset_guard_on_voting_writes():
  # A reset waits for in-flight operations to finish and holds the same lock
  # exclusively. New operations fail while the persisted reset is incomplete.
  if request.method!="POST" and request.endpoint!="agent_access":return
- conn=None
+ init_universal_reset_db()
+ conn=central_control_db()
  try:
-  init_universal_reset_db()
-  conn=central_control_db()
   last=guard_reset_writes(conn)
  except UniversalResetInProgress as exc:
-  if conn is not None:conn.close()
+  conn.close()
   return Response(str(exc),status=503)
  except Exception:
-  if conn is not None:conn.close()
+  conn.close()
   app.logger.exception("Could not confirm universal reset status")
   return Response("Terminal reset status is temporarily unavailable. Retry shortly.",status=503)
  g.universal_reset_guard=conn
@@ -8867,7 +8852,7 @@ def admin_data_files():
 
  files=[]
  for key,spec in DATA_FILE_SPECS.items():
-  path=managed_data_file(spec["configured"](),seed=False)
+  path=managed_data_file(spec["configured"]())
   files.append({
    "key":key,"label":spec["label"],"filename":os.path.basename(path),
    "size":os.path.getsize(path) if os.path.isfile(path) else 0,
@@ -8881,55 +8866,42 @@ def admin_data_files():
   "filename":MEMBERSHIP_CSV_FILENAME,"size":0,
   "modified":"Live details are checked only when an action is requested", "remote":True,
  })
+ closed_streams=[]
+ closed_streams_error=""
+ try:
+  # This is a display-only query. Do not run con() schema maintenance or wait
+  # 30 seconds behind an active vote/report transaction while loading admin.
+  c=sqlite3.connect(DB,timeout=1)
+  c.row_factory=sqlite3.Row
+  c.execute("PRAGMA busy_timeout=1000")
+  try:
+   closed_streams=c.execute("""SELECT session_date,county,constituency,ward,
+                                      poll_station,stream,closed_at
+                               FROM stream_sessions
+                               WHERE closed_at IS NOT NULL
+                               ORDER BY closed_at DESC,poll_station,stream""").fetchall()
+  finally:
+   c.close()
+ except Exception as exc:
+  app.logger.exception("Admin closed-stream list could not be loaded")
+  closed_streams_error="Closed voting streams could not be loaded: "+str(exc)
+ master_batches=[]
+ master_register_error=""
+ if master_register.configured():
+  try:master_batches=master_register_batches()
+  except Exception as exc:
+   app.logger.exception("Master register status could not be loaded")
+   master_register_error=str(exc)
  return render_template(
  "admin_data_files.html",files=files,csrf_token=token,
   message=session.pop("data_files_message",None),error=session.pop("data_files_error",None),
   persistent=bool(DATA_UPLOAD_DIR),voter_verification_base_url=VOTER_VERIFICATION_BASE_URL,
   candidate_portal_base_url=CANDIDATE_PORTAL_BASE_URL,
-  master_register_configured=master_register.configured(),master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
+  closed_streams=closed_streams,closed_streams_error=closed_streams_error,
+  master_register_configured=master_register.configured(),master_batches=master_batches,
+  master_register_error=master_register_error,master_import_state=dict(_MASTER_REGISTER_IMPORT_STATE),
   phone_backfill_state=dict(_PHONE_BACKFILL_STATE)
  )
-
-
-@app.get("/admin/data-files/closed-streams")
-def admin_data_files_closed_streams():
- if not repository_admin_logged_in():
-  return Response("Administrator login required.",status=401)
- rows=[]
- columns="session_date,county,constituency,ward,poll_station,stream,closed_at"
- try:
-  if DATABASE_URL:
-   # Central locks survive Render redeploys. A read here must never run DDL.
-   with central_control_db() as conn,conn.cursor() as cur:
-    cur.execute("SET LOCAL statement_timeout = '2s'")
-    cur.execute(f"""SELECT {columns} FROM simulation_terminal_locks
-                    WHERE closed_at IS NOT NULL AND closed_at<>'' 
-                    ORDER BY closed_at DESC,poll_station,stream""")
-    rows=cur.fetchall()
-  elif os.path.isfile(DB):
-   with closing(sqlite3.connect(DB,timeout=1)) as conn:
-    conn.row_factory=sqlite3.Row
-    table=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stream_sessions'").fetchone()
-    if table:
-     rows=conn.execute(f"""SELECT {columns} FROM stream_sessions WHERE closed_at IS NOT NULL
-                           ORDER BY closed_at DESC,poll_station,stream""").fetchall()
- except Exception:
-  app.logger.exception("Admin closed-stream list could not be loaded")
-  return Response("Closed streams are temporarily unavailable.",status=503)
- return render_template("admin_closed_streams.html",closed_streams=rows),200,{"Cache-Control":"no-store"}
-
-
-@app.get("/admin/data-files/master-batches")
-def admin_data_files_master_batches():
- if not repository_admin_logged_in():
-  return Response("Administrator login required.",status=401)
- try:
-  batches=master_register_batches()
- except Exception:
-  app.logger.exception("Master register status could not be loaded")
-  return Response("Master register status is temporarily unavailable.",status=503)
- return render_template("admin_master_batches.html",master_batches=batches,
-                        csrf_token=session.get("data_files_csrf","")),200,{"Cache-Control":"no-store"}
 
 
 @app.route("/membership",methods=["GET","POST"])
@@ -9648,8 +9620,7 @@ def id_serial_lookup():
  polling_station=None
  error=None
  national_id=""
- lease_unavailable=False
- if lookup_terminal and request.method=="POST":
+ if lookup_terminal:
   try:
    if not serial_lookup_lease_is_current(lookup_terminal):
     session.pop("serial_lookup_terminal",None);lookup_terminal=None
@@ -9659,14 +9630,11 @@ def id_serial_lookup():
    # Do not destroy a valid browser login merely because PostgreSQL or Render
    # was briefly unreachable. The page remains usable and its heartbeat will
    # renew the same token as soon as the service recovers.
-   lease_unavailable=True
-   error="Connection interrupted. This terminal remains signed in. Retry the lookup after reconnecting."
+   error="Connection interrupted. This terminal remains signed in and will reconnect automatically."
  if request.method=="POST":
   supplied=request.form.get("csrf_token","")
   if not supplied or not hmac.compare_digest(supplied,token):
    error="Security token expired. Reload the page and try again."
-  elif lease_unavailable:
-   pass  # Keep the session but wait for authoritative lease validation.
   elif not lookup_terminal:
    terminal_id=str(request.form.get("terminal_id") or "").strip()
    terminal_password=str(request.form.get("terminal_password") or "")
@@ -10081,52 +10049,45 @@ def report_repository():
  return resp
 
 def opening_repository_data(filters,page=1,per_page=50,history=False):
- """Read report rows, count and filter options in one database round trip."""
+ """Return paginated opening certificates and cascading filter choices."""
  init_repository_db()
  party_code=requested_report_party(filters.get("party_code"))
- rank_condition="version_rank>1" if history else "version_rank=1"
- keys=("county","constituency","ward","poll_station","stream")
- area={key:(filters.get(key) or "").strip() for key in keys}
- party_condition="" if party_code=="ALL" else "AND party_code=%(party)s"
- params={**area,"party":party_code,"limit":per_page,"offset":(page-1)*per_page}
- with repository_db() as conn, conn.cursor() as cur:
-  cur.execute(f"""
-   WITH reports AS MATERIALIZED (
-    SELECT id,party_code,session_date,county,constituency,ward,poll_station,stream,
-           opened_at,deposited_at,filename
-    FROM simulation_opening_pdf_report_versions
-    WHERE {rank_condition} AND NOT withdrawn {party_condition}
-   ), matches AS MATERIALIZED (
-    SELECT * FROM reports
-    WHERE (%(county)s='' OR county=%(county)s)
-      AND (%(constituency)s='' OR constituency=%(constituency)s)
-      AND (%(ward)s='' OR ward=%(ward)s)
-      AND (%(poll_station)s='' OR poll_station=%(poll_station)s)
-      AND (%(stream)s='' OR stream=%(stream)s)
-   ), page_rows AS (
-    SELECT * FROM matches ORDER BY deposited_at DESC,id DESC LIMIT %(limit)s OFFSET %(offset)s
-   )
-   SELECT (SELECT COUNT(*) FROM matches) AS total,
-          (SELECT jsonb_agg(page_rows ORDER BY deposited_at DESC,id DESC) FROM page_rows) AS rows,
-          ARRAY(SELECT DISTINCT county FROM reports WHERE county<>'' ORDER BY county) AS counties,
-          ARRAY(SELECT DISTINCT constituency FROM reports WHERE constituency<>''
-                AND (%(county)s='' OR county=%(county)s) ORDER BY constituency) AS constituencies,
-          ARRAY(SELECT DISTINCT ward FROM reports WHERE ward<>''
-                AND (%(county)s='' OR county=%(county)s)
-                AND (%(constituency)s='' OR constituency=%(constituency)s) ORDER BY ward) AS wards,
-          ARRAY(SELECT DISTINCT poll_station FROM reports WHERE poll_station<>''
-                AND (%(county)s='' OR county=%(county)s)
-                AND (%(constituency)s='' OR constituency=%(constituency)s)
-                AND (%(ward)s='' OR ward=%(ward)s) ORDER BY poll_station) AS stations,
-          ARRAY(SELECT DISTINCT stream FROM reports WHERE stream<>''
-                AND (%(county)s='' OR county=%(county)s)
-                AND (%(constituency)s='' OR constituency=%(constituency)s)
-                AND (%(ward)s='' OR ward=%(ward)s)
-                AND (%(poll_station)s='' OR poll_station=%(poll_station)s) ORDER BY stream) AS streams
-   """,params)
-  data=cur.fetchone()
- return data["rows"] or [],data["total"],{
-  key:data[key] for key in ("counties","constituencies","wards","stations","streams")}
+ version_condition="version_rank>1" if history else "version_rank=1"
+ where=[version_condition,"NOT withdrawn"];params=[]
+ if party_code!="ALL":
+  where.append("party_code=%s");params.append(party_code)
+ for key in ("county","constituency","ward","poll_station","stream"):
+  value=(filters.get(key) or "").strip()
+  if value:
+   where.append(f"{key}=%s");params.append(value)
+ base=" WHERE "+" AND ".join(where)
+ offset=(page-1)*per_page
+ choices={"counties":[],"constituencies":[],"wards":[],"stations":[],"streams":[]}
+ specs=[("counties","county",()),("constituencies","constituency",("county",)),
+        ("wards","ward",("county","constituency")),
+        ("stations","poll_station",("county","constituency","ward")),
+        ("streams","stream",("county","constituency","ward","poll_station"))]
+ with repository_db() as conn:
+  with conn.cursor() as cur:
+   cur.execute(f"SELECT COUNT(*) AS n FROM simulation_opening_pdf_report_versions{base}",params)
+   total=int(cur.fetchone()["n"] or 0)
+   cur.execute(f"""SELECT id,party_code,session_date,county,constituency,ward,poll_station,stream,
+                    opened_at,deposited_at,filename
+                   FROM simulation_opening_pdf_report_versions{base}
+                   ORDER BY deposited_at DESC,id DESC LIMIT %s OFFSET %s""",params+[per_page,offset])
+   rows=cur.fetchall()
+   for output,column,parents in specs:
+    choice_where=[version_condition,"NOT withdrawn"];choice_params=[]
+    if party_code!="ALL":
+     choice_where.append("party_code=%s");choice_params.append(party_code)
+    for parent in parents:
+     value=(filters.get(parent) or "").strip()
+     if value:
+      choice_where.append(f"{parent}=%s");choice_params.append(value)
+    clause=" WHERE "+" AND ".join(choice_where)+" AND "
+    cur.execute(f"SELECT DISTINCT {column} AS value FROM simulation_opening_pdf_report_versions{clause}COALESCE({column},'')<>'' ORDER BY {column}",choice_params)
+    choices[output]=[item["value"] for item in cur.fetchall()]
+ return rows,total,choices
 
 @app.get("/opening-report-repository")
 def opening_report_repository():
@@ -10298,111 +10259,77 @@ def repository_delete(report_id):
   return redirect(url_for('report_repository_category',election=election))
  return redirect(url_for('report_repository'))
 
-_HISTORY_PHOTO_VERSION = "history-inline-photos-v2"
+_HISTORY_COVER_VERSION = "history-cover-v1"
 _HISTORY_CANDIDATE_ID = re.compile(r"(?<![A-Z0-9-])(?:[A-Z0-9]+-)?CAND-\d+(?![A-Z0-9-])", re.I)
-_HISTORY_COVER_TEXT = "The archived tally and certification pages follow this cover."
 
-def history_cover_photos(document, page):
- """Recover the existing cover's photos using their printed candidate IDs."""
- photos={}
- images=page.get_image_info(xrefs=True)
- for match in _HISTORY_CANDIDATE_ID.finditer(page.get_text()):
-  for label in page.search_for(match.group()):
-   matches=[image for image in images if image["xref"]
-            and image["bbox"][2]<label.x0
-            and image["bbox"][1] <= (label.y0+label.y1)/2 <= image["bbox"][3]]
+def add_history_report_cover(report):
+ """Add branding and verified candidate photos while retaining the archived tally pages."""
+ original=PdfReader(BytesIO(report["pdf_data"]))
+ candidate_ids={}
+ for page in original.pages:
+  for match in _HISTORY_CANDIDATE_ID.finditer(page.extract_text() or ""):
+   candidate_ids.setdefault(match.group().upper(),None)
+
+ roster={}
+ if candidate_ids:
+  catalogue=candidate_portal_catalog(report,report["party_code"],background=True)
+  legacy_matches={}
+  for candidate in catalogue.get(report["election"],[]):
+   candidate_id=candidate["candidate_id"].upper()
+   if candidate_id in candidate_ids:
+    roster[candidate_id]=candidate
+   prefix=report["party_code"]+"-"
+   if candidate_id.startswith(prefix):
+    legacy_id=candidate_id.removeprefix(prefix)
+    legacy_matches.setdefault(legacy_id,[]).append(candidate)
+  for candidate_id in candidate_ids.keys()-roster.keys():
+   matches=legacy_matches.get(candidate_id,[])
    if len(matches)==1:
-    photos[match.group().upper()]=document.extract_image(matches[0]["xref"])["image"]
- return photos
+    roster[candidate_id]=matches[0]
 
-def history_tally_photo_cells(page, fitz):
- """Find empty photo cells in candidate tally rows identified by candidate ID."""
- images=[fitz.Rect(image["bbox"]) for image in page.get_image_info()]
- cells=[]
- tally_found=False
- for table in page.find_tables(strategy="lines_strict").tables:
-  values=table.extract()
-  for index,header in enumerate(values):
-   titles=[re.sub(r"\s+"," ",str(value or "").strip().lower()) for value in header]
-   if titles[:4]==["rank","photo","candidate","votes"]:
-    tally_found=True
-    break
-  else:
-   continue
-  for row,layout in zip(values[index+1:],table.rows[index+1:]):
-   identity=_HISTORY_CANDIDATE_ID.findall(row[2] or "")
-   if len(identity)!=1 or not re.fullmatch(r"#?\s*\d+",(row[0] or "").strip()):
-    continue
-   if not layout.cells[1]:
-    continue
-   cell=fitz.Rect(layout.cells[1])
-   if not any(cell.contains(image.tl) and cell.intersects(image) for image in images):
-    cells.append((identity[0].upper(),cell))
- return tally_found,cells
+ banner=active_brand_asset_path(report["party_code"],report=True)
+ styles=getSampleStyleSheet()
+ body=styles["BodyText"]
+ title=ParagraphStyle("ArchivedReportTitle",parent=styles["Title"],alignment=TA_CENTER)
+ story=[RLImage(banner,width=175*mm,height=35*mm,kind="proportional"),Spacer(1,4*mm),
+        Paragraph(str(escape(report["election_title"]))+" Closing Report",title),
+        Paragraph("TRAINING / SIMULATION ONLY",body),
+        Paragraph(str(escape(report["poll_station"]))+" · "+str(escape(report["stream"])),body),
+        Paragraph("Closed "+str(escape(report["closed_at"] or "time unavailable")),body),
+        Spacer(1,4*mm),Paragraph("Candidate Photos",styles["Heading2"]),
+        Paragraph("The archived tally and certification pages follow this cover.",body)]
 
-def add_history_report_photos(report):
- """Place photos beside saved counts, keeping the original tally and certification."""
- import fitz
- with fitz.open(stream=report["pdf_data"],filetype="pdf") as document:
-  photos={}
-  first_tally_page=0
-  if report["format_version"]=="history-cover-v1":
-   while first_tally_page<len(document):
-    page=document[first_tally_page]
-    text=page.get_text()
-    if first_tally_page==0:
-     if _HISTORY_COVER_TEXT not in text:
-      raise ValueError("Archived photo cover could not be identified.")
-    elif ("REPORT LOCATION IDENTIFICATION" in text
-          or ("County" in text and "Constituency" in text)
-          or history_tally_photo_cells(page,fitz)[0]):
-     break
-    photos.update(history_cover_photos(document,page))
-    first_tally_page+=1
-  placements=[]
-  tally_found=False
-  for page_number in range(first_tally_page,len(document)):
-   found,cells=history_tally_photo_cells(document[page_number],fitz)
-   tally_found=tally_found or found
-   placements.extend((page_number,identity,cell) for identity,cell in cells)
-  if not tally_found:
-   raise ValueError("Archived PDF has no identifiable tally table.")
+ if candidate_ids:
+  rows=[]
+  deadline=time.monotonic()+6
+  attempted=0
+  loaded=0
+  for candidate_id in candidate_ids:
+   candidate=roster.get(candidate_id,{})
+   source=candidate.get("photo_url")
+   photo=_pdf_photo(source,deadline) if source else None
+   attempted+=bool(source)
+   loaded+=bool(photo)
+   identity=Paragraph(str(escape(candidate.get("name") or candidate_id))+
+                      ("<br/>"+str(escape(candidate_id)) if candidate else ""),body)
+   rows.append([photo or Paragraph("Photo unavailable",body),identity])
+  if attempted and not loaded:
+   raise RuntimeError("Candidate photo service returned no images.")
+  photos=Table(rows,colWidths=[38*mm,132*mm],hAlign="LEFT")
+  photos.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+                              ("BOTTOMPADDING",(0,0),(-1,-1),8)]))
+  story.extend([Spacer(1,3*mm),photos])
+ else:
+  story.append(Paragraph("Candidate IDs could not be recovered from this archived PDF.",body))
 
-  missing={identity for _,identity,_ in placements if identity not in photos}
-  if missing:
-   catalogue=candidate_portal_catalog(report,report["party_code"],background=True)
-   roster={candidate["candidate_id"].upper():candidate
-           for candidate in catalogue.get(report["election"],[])}
-   deadline=time.monotonic()+6
-   for identity in sorted(missing):
-    candidate=roster.get(identity) or roster.get(report["party_code"]+"-"+identity) or {}
-    source=candidate.get("photo_url")
-    if source:
-     photo=_pdf_photo(source,deadline)
-     if photo is None:
-      raise RuntimeError("Candidate photo temporarily unavailable.")
-     photos[identity]=photo._source_buffer.getvalue()
-
-  for page_number,identity,cell in placements:
-   image=photos.get(identity)
-   if image:
-    cell=fitz.Rect(cell.x0+2,cell.y0+1,cell.x1-2,cell.y1-1)
-    if not cell.is_empty:
-     document[page_number].insert_image(cell,stream=image,keep_proportion=True)
-
-  first=document[first_tally_page]
-  banner=active_brand_asset_path(report["party_code"],report=True)
-  # The modern renderer already embeds this banner at the top of its first page.
-  if not any(fitz.Rect(image["bbox"]).width>first.rect.width*0.5
-             and image["bbox"][1]<first.rect.height*0.15 for image in first.get_image_info()):
-   media=first.mediabox
-   banner_height=86
-   first.set_mediabox(fitz.Rect(media.x0,media.y0,media.x1,media.y1+banner_height))
-   first.insert_image(fitz.Rect(20,4,first.rect.width-20,banner_height-4),filename=banner)
-  if first_tally_page:
-   document.delete_pages(0,first_tally_page-1)
-  return document.tobytes(garbage=3,deflate=True)
-
+ cover=BytesIO()
+ SimpleDocTemplate(cover,pagesize=A4,title="Archived Closing Report").build(story)
+ writer=PdfWriter()
+ writer.append(PdfReader(cover),import_outline=False)
+ writer.append(original,import_outline=False)
+ output=BytesIO()
+ writer.write(output)
+ return output.getvalue()
 
 def upgrade_one_history_report(retry_after):
  init_repository_db()
@@ -10418,25 +10345,25 @@ def upgrade_one_history_report(retry_after):
                    AND reports.format_version<>%s AND NOT (reports.id=ANY(%s))
                    AND octet_length(reports.pdf_data)<=%s
                  ORDER BY reports.id DESC LIMIT 1""",
-              (_HISTORY_PHOTO_VERSION,list(retry_after),20*1024*1024))
+              (_HISTORY_COVER_VERSION,list(retry_after),20*1024*1024))
   report=cur.fetchone()
  if report is None:
   return False
  try:
-  pdf=add_history_report_photos(report)
+  pdf=add_history_report_cover(report)
   with repository_db() as conn, conn.cursor() as cur:
    cur.execute("SET LOCAL lock_timeout = '500ms'")
    cur.execute("SET LOCAL statement_timeout = '2s'")
    cur.execute("""UPDATE simulation_pdf_reports SET pdf_data=%s,format_version=%s
                   WHERE id=%s AND NOT withdrawn AND format_version=%s AND deposited_at=%s""",
-               (psycopg.Binary(pdf),_HISTORY_PHOTO_VERSION,report["id"],
+               (psycopg.Binary(pdf),_HISTORY_COVER_VERSION,report["id"],
                 report["format_version"],report["deposited_at"]))
  except Exception as exc:
   retry_after[report["id"]]=time.monotonic()+300
-  app.logger.warning("Archived closing report %s photo update will retry: %s",report["id"],exc)
+  app.logger.warning("Archived closing report %s cover update will retry: %s",report["id"],exc)
  return True
 
-def run_history_report_photo_backfill():
+def run_history_report_cover_backfill():
  """Process one archived PDF at a time, outside request threads."""
  retry_after={}
  time.sleep(45)
@@ -10445,7 +10372,7 @@ def run_history_report_photo_backfill():
   try:
    updated=upgrade_one_history_report(retry_after)
   except Exception:
-   app.logger.exception("Archived closing report photo backfill will retry")
+   app.logger.exception("Archived closing report cover backfill will retry")
    updated=False
   time.sleep(45 if updated else 120)
 
@@ -10985,12 +10912,15 @@ def refresh_presentation_brand():
   time.sleep(10)
 
 
-_ARCHIVE_PHOTO_WORKER = __name__=="__main__" and sys.argv[1:]==["--archive-photos"]
-
-if DATABASE_URL and not _ARCHIVE_PHOTO_WORKER:
+if DATABASE_URL:
  threading.Thread(target=refresh_presentation_brand,name="presentation-brand-refresh",daemon=True).start()
  threading.Thread(target=run_electronic_stream_closer,name="electronic-stream-closer",daemon=True).start()
+ threading.Thread(target=run_history_report_cover_backfill,name="history-report-cover",daemon=True).start()
 
+
+# Begin warming database + Kobo voter tallies as soon as each Render worker is
+# ready. This work no longer sits on the critical path of a dashboard request.
+refresh_registered_tallies_background(load_saved=True)
 
 from terminal_licensing import register_terminal_licensing
 register_terminal_licensing(app, central_control_db, terminal_assignment_rows, repository_admin_logged_in, {
@@ -10998,10 +10928,4 @@ register_terminal_licensing(app, central_control_db, terminal_assignment_rows, r
  "password":SMTP_PASSWORD,"ssl":SMTP_USE_SSL,
 })
 
-if __name__=="__main__":
- if _ARCHIVE_PHOTO_WORKER:
-  if not DATABASE_URL:
-   raise SystemExit("Configure VOTING_DATABASE_URL or DATABASE_URL for archive photo processing.")
-  run_history_report_photo_backfill()
- else:
-  app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")))
+if __name__=="__main__": app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")))
