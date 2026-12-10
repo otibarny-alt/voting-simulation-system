@@ -388,14 +388,16 @@ def inject_voting_agent_access():
  return {"agent_access":current_agent_access(),"party_brand":dict(_PARTY_BRAND_CACHE["value"])}
 
 
-def managed_data_file(configured_name):
+def managed_data_file(configured_name, *, seed=True):
  """Resolve a CSV from persistent upload storage, seeding it from the build."""
  configured_name=str(configured_name or "").strip()
  packaged=configured_name if os.path.isabs(configured_name) else os.path.join(app.root_path,configured_name)
  if not DATA_UPLOAD_DIR:
   return packaged
- os.makedirs(DATA_UPLOAD_DIR,exist_ok=True)
  target=os.path.join(DATA_UPLOAD_DIR,os.path.basename(configured_name))
+ if not seed:
+  return target if os.path.isfile(target) else packaged
+ os.makedirs(DATA_UPLOAD_DIR,exist_ok=True)
  if not os.path.exists(target) and os.path.isfile(packaged):
   shutil.copy2(packaged,target)
  return target
@@ -502,11 +504,11 @@ def system_unavailable_v23_213():
 @app.get("/service-worker-v23-213.js")
 def service_worker_v23_213():
  """Replace upstream 502/503/504 navigation responses with a cached recovery UI."""
- script=r'''const CACHE="odm-terminal-fallback-v23-213-fast";
+ script=r'''const CACHE="odm-terminal-fallback-v23-213-recovery2";
 const FALLBACK="/system-unavailable-v23-213";
 const PRECACHE=[FALLBACK];
 self.addEventListener("install",event=>{
- event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(PRECACHE)).then(()=>self.skipWaiting()));
+ event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(PRECACHE.map(url=>new Request(url,{cache:"reload"})))).then(()=>self.skipWaiting()));
 });
 self.addEventListener("activate",event=>{
  event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(key=>key.startsWith("odm-terminal-fallback-")&&key!==CACHE).map(key=>caches.delete(key)))).then(()=>self.clients.claim()));
@@ -4911,7 +4913,7 @@ def _persistent_dashboard_snapshot(election):
   local_count=int(c.execute(f"SELECT COUNT(*) FROM demo_votes WHERE LOWER(election) IN ({marks})",aliases).fetchone()[0] or 0)
   c.close()
   if pending:
-   sync_unmirrored_votes_to_dashboard()
+   defer_dashboard_sync()
  except Exception as exc:
   app.logger.warning("%s dashboard mirror sync failed; using local fallback: %s", election, exc)
   return None
@@ -8858,7 +8860,7 @@ def admin_data_files():
 
  files=[]
  for key,spec in DATA_FILE_SPECS.items():
-  path=managed_data_file(spec["configured"]())
+  path=managed_data_file(spec["configured"](),seed=False)
   files.append({
    "key":key,"label":spec["label"],"filename":os.path.basename(path),
    "size":os.path.getsize(path) if os.path.isfile(path) else 0,
