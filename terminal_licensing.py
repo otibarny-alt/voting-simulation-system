@@ -7,6 +7,7 @@ import re
 import secrets
 import smtplib
 import ssl
+import threading
 from collections import Counter
 from datetime import datetime
 from email.message import EmailMessage
@@ -21,6 +22,8 @@ from flask import (
 from itsdangerous import BadSignature, URLSafeSerializer, URLSafeTimedSerializer
 
 PRICE = 2600
+MAX_PAYMENT = 250_000
+STREAMS_PER_PAYMENT = MAX_PAYMENT // PRICE
 AVAILABLE_STATES = {"ready", "failed"}
 STATUS_LABELS = {
     "ready": "Available",
@@ -54,6 +57,10 @@ CREATE TABLE IF NOT EXISTS terminal_stream_licenses (
 );
 ALTER TABLE terminal_stream_licenses ADD COLUMN IF NOT EXISTS bulk_order_id TEXT;
 ALTER TABLE terminal_stream_licenses ADD COLUMN IF NOT EXISTS bulk_stream_keys TEXT[];
+ALTER TABLE terminal_stream_licenses ADD COLUMN IF NOT EXISTS payer_phone TEXT;
+ALTER TABLE terminal_stream_licenses ADD COLUMN IF NOT EXISTS payment_group TEXT;
+CREATE INDEX IF NOT EXISTS terminal_stream_licences_payment_group_idx
+    ON terminal_stream_licenses (payment_group) WHERE payment_group IS NOT NULL;
 CREATE INDEX IF NOT EXISTS terminal_stream_licences_bulk_idx
     ON terminal_stream_licenses (bulk_order_id) WHERE bulk_order_id IS NOT NULL;
 """
@@ -312,15 +319,17 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
         with db() as conn:
             reserved = conn.execute(
                 """UPDATE terminal_stream_licenses SET state='starting',
-                   checkout_id=NULL, checked_at=NULL
+                   checkout_id=NULL, checked_at=NULL, payer_phone=%s
                    WHERE id=%s AND bulk_order_id IS NULL AND bulk_stream_keys IS NULL
                    AND state IN ('ready','failed') RETURNING id""",
-                (order_id,),
+                (phone, order_id),
             ).fetchone()
         if reserved:
             request_payment(order_id, phone, settings, PRICE)
 
     def request_payment(order_id, phone, settings, amount, bulk=False):
+        if not 0 < amount <= MAX_PAYMENT:
+            raise ValueError("M-PESA payment exceeds the transaction limit.")
         callback = absolute(settings, "callback", token=signature("callback").dumps(order_id))
         state, checkout_id = "review", None
         try:
@@ -335,8 +344,8 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             current_app.logger.warning("Daraja STK initiation needs review for licence %s", order_id)
         with db() as conn:
             conn.execute(
-                "UPDATE terminal_stream_licenses SET state=%s, checkout_id=%s WHERE id=%s",
-                (state, checkout_id, order_id),
+                "UPDATE terminal_stream_licenses SET state=%s, checkout_id=%s, payer_phone=%s WHERE id=%s",
+                (state, checkout_id, phone, order_id),
             )
             if bulk:
                 sync_bulk_streams(conn, order_id, state)
@@ -351,6 +360,41 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                 conn.execute(SCHEMA)
             schema_ready = True
 
+    reconcile_lock = threading.Lock()
+
+    def refresh_pending(settings, keys):
+        if not enabled(settings) or not reconcile_lock.acquire(blocking=False):
+            return
+        flask_app = current_app._get_current_object()
+
+        def refresh():
+            try:
+                with flask_app.app_context():
+                    with db() as conn:
+                        orders = conn.execute(
+                            """SELECT p.* FROM terminal_stream_licenses p
+                               WHERE p.mode=%s AND p.state='pending' AND p.checkout_id IS NOT NULL
+                                 AND (p.checked_at IS NULL OR p.checked_at < NOW()-INTERVAL '15 seconds')
+                                 AND p.id IN (
+                                   SELECT COALESCE(m.bulk_order_id,m.id)
+                                   FROM terminal_stream_licenses m WHERE m.mode=%s AND m.stream_key=ANY(%s)
+                                 )
+                               ORDER BY p.checked_at NULLS FIRST LIMIT 8""",
+                            (settings.mode, settings.mode, list(keys)),
+                        ).fetchall()
+                    for order in orders:
+                        reconcile(order, settings)
+            except Exception:
+                flask_app.logger.exception("Could not refresh pending licence payments")
+            finally:
+                reconcile_lock.release()
+
+        try:
+            threading.Thread(target=refresh, daemon=True, name="licence-reconciliation").start()
+        except RuntimeError:
+            reconcile_lock.release()
+            raise
+
     def stream_statuses(settings, keys):
         if not keys:
             return {}
@@ -361,6 +405,8 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                     WHERE mode=%s AND stream_key=ANY(%s)""",
                 (settings.mode, list(keys)),
             ).fetchall()
+        if any(row["state"] == "pending" for row in orders):
+            refresh_pending(settings, keys)
         states = {row["stream_key"]: row["state"] for row in orders}
         return {key: STATUS_LABELS.get(states.get(key, "ready"), "Payment under review") for key in keys}
 
@@ -450,7 +496,11 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                     if settings.mode == "sandbox" and not status_only:
                         conn.execute(
                             """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
-                               VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO NOTHING""",
+                               VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO UPDATE
+                               SET id=EXCLUDED.id,email=EXCLUDED.email,checkout_id=NULL,checked_at=NULL,payer_phone=NULL
+                               WHERE terminal_stream_licenses.state IN ('ready','failed')
+                                 AND terminal_stream_licenses.bulk_order_id IS NULL
+                                 AND lower(terminal_stream_licenses.email)<>lower(EXCLUDED.email)""",
                             (secrets.token_hex(16), settings.mode, key, email),
                         )
                     order = conn.execute(
@@ -496,6 +546,52 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             ))
         ]}
 
+    def start_bulk_payment(order, phone, settings):
+        keys = order["bulk_stream_keys"]
+        amount = order_amount(order)
+        if amount > MAX_PAYMENT:
+            return "This older checkout exceeds the payment limit. Select the streams again to split it."
+        with db() as conn:
+            parent = conn.execute(
+                "SELECT state FROM terminal_stream_licenses WHERE id=%s FOR UPDATE",
+                (order["id"],),
+            ).fetchone()
+            if not parent or parent["state"] != "ready":
+                return "This payment already started. Reload to see its status."
+            if settings.mode == "sandbox":
+                conn.execute(
+                    """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
+                       SELECT md5(%s || key),%s,key,%s FROM unnest(%s::text[]) AS streams(key)
+                       ORDER BY key ON CONFLICT (mode,stream_key) DO NOTHING""",
+                    (order["id"], settings.mode, order["email"], keys),
+                )
+            streams = conn.execute(
+                """SELECT id,email,state,bulk_order_id FROM terminal_stream_licenses
+                   WHERE mode=%s AND stream_key=ANY(%s) ORDER BY stream_key FOR UPDATE""",
+                (settings.mode, keys),
+            ).fetchall()
+            if len(streams) != len(keys) or (settings.mode != "sandbox" and any(
+                row["email"].casefold() != order["email"].casefold() for row in streams
+            )):
+                conn.rollback()
+                return "Each selected stream must be available to the same approved email."
+            if any(row["state"] not in AVAILABLE_STATES or row["bulk_order_id"] for row in streams):
+                conn.rollback()
+                return "A stream was purchased or has a payment in progress. Refresh the stream list."
+            conn.execute(
+                """UPDATE terminal_stream_licenses SET state='starting',bulk_order_id=%s,
+                   id=CASE WHEN lower(email)<>lower(%s) THEN md5(%s || stream_key) ELSE id END,
+                   email=%s,checkout_id=NULL,checked_at=NULL,payer_phone=NULL
+                   WHERE mode=%s AND stream_key=ANY(%s)""",
+                (order["id"], order["email"], order["id"], order["email"], settings.mode, keys),
+            )
+            conn.execute(
+                "UPDATE terminal_stream_licenses SET state='starting',payer_phone=%s WHERE id=%s",
+                (phone, order["id"]),
+            )
+        request_payment(order["id"], phone, settings, amount, bulk=True)
+        return None
+
     @bp.route("/bulk", methods=["GET", "POST"])
     def bulk_purchase():
         settings = config()
@@ -518,44 +614,43 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             else:
                 find_assignments(keys)
                 ensure_schema()
-                order_id = secrets.token_hex(16)
+                group = secrets.token_hex(16)
+                payment_ids = []
                 with db() as conn:
-                    if settings.mode == "sandbox":
+                    for start in range(0, len(keys), STREAMS_PER_PAYMENT):
+                        order_id = secrets.token_hex(16)
+                        payment_ids.append(order_id)
                         conn.execute(
-                            """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
-                               SELECT md5(%s || key),%s,key,%s FROM unnest(%s::text[]) AS streams(key)
-                               ORDER BY key ON CONFLICT (mode,stream_key) DO NOTHING""",
-                            (order_id, settings.mode, email, keys),
+                            """INSERT INTO terminal_stream_licenses
+                               (id,mode,stream_key,email,bulk_stream_keys,payment_group,payer_phone)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                            (order_id, settings.mode, "bulk:" + order_id, email,
+                             keys[start:start + STREAMS_PER_PAYMENT], group, phone),
                         )
-                    orders = conn.execute(
-                        """SELECT id,email,state,bulk_order_id FROM terminal_stream_licenses
-                           WHERE mode=%s AND stream_key=ANY(%s) ORDER BY stream_key FOR UPDATE""",
-                        (settings.mode, keys),
-                    ).fetchall()
-                    if len(orders) != len(keys) or any(order["email"].casefold() != email.casefold() for order in orders):
-                        error = "Each selected stream must be available to the same approved email."
-                    elif any(order["state"] not in AVAILABLE_STATES or order["bulk_order_id"] for order in orders):
-                        error = "One or more selected streams are already purchased or have a pending payment. Refresh the list and try again."
-                    if error:
-                        conn.rollback()
-                    else:
-                        conn.execute(
-                            """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email,state,bulk_stream_keys)
-                               VALUES (%s,%s,%s,%s,'starting',%s)""",
-                            (order_id, settings.mode, "bulk:" + order_id, email, keys),
-                        )
-                        conn.execute(
-                            """UPDATE terminal_stream_licenses SET state='starting',bulk_order_id=%s,
-                               checkout_id=NULL,checked_at=NULL
-                               WHERE mode=%s AND stream_key=ANY(%s)""",
-                            (order_id, settings.mode, keys),
-                        )
+                first = load(payment_ids[0], settings)
+                if len(payment_ids) == 1:
+                    error = start_bulk_payment(first, phone, settings)
                 if not error:
-                    request_payment(order_id, phone, settings, PRICE * len(keys), bulk=True)
-                    return redirect(url_for(".checkout", token=signature("invite").dumps(order_id)), code=303)
+                    return redirect(url_for(".checkout", token=signature("invite").dumps(first["id"])), code=303)
         return render_template("stream_licence.html", page="bulk", amount=PRICE,
                                csrf=form_token(), mode=settings.mode, error=error, selection=selection,
-                               keys=keys, email=request.form.get("email", ""), phone=request.form.get("phone", ""))
+                               keys=keys, email=request.form.get("email", ""), phone=request.form.get("phone", ""),
+                               streams_per_payment=STREAMS_PER_PAYMENT)
+
+    @bp.get("/admin/purchases")
+    def purchases():
+        if not admin_logged_in():
+            return redirect(url_for("repository_admin_login", next=request.path))
+        ensure_schema()
+        with db() as conn:
+            rows = conn.execute(
+                """SELECT mode,email,payer_phone,paid_at,checkout_id,
+                          COALESCE(cardinality(bulk_stream_keys),1) AS stream_count
+                   FROM terminal_stream_licenses
+                   WHERE state='paid' AND bulk_order_id IS NULL
+                   ORDER BY paid_at DESC NULLS LAST,id DESC"""
+            ).fetchall()
+        return render_template("licence_purchases.html", purchases=rows)
 
     @bp.route("/admin", methods=["GET", "POST"])
     def invite():
@@ -579,7 +674,11 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                 with db() as conn:
                     order = conn.execute(
                         """INSERT INTO terminal_stream_licenses (id,mode,stream_key,email)
-                           VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO NOTHING
+                           VALUES (%s,%s,%s,%s) ON CONFLICT (mode,stream_key) DO UPDATE
+                           SET id=EXCLUDED.id,email=EXCLUDED.email,checkout_id=NULL,checked_at=NULL,payer_phone=NULL
+                           WHERE terminal_stream_licenses.state='failed'
+                             AND terminal_stream_licenses.bulk_order_id IS NULL
+                             AND lower(terminal_stream_licenses.email)<>lower(EXCLUDED.email)
                            RETURNING id,email""", (secrets.token_hex(16), settings.mode, key, email),
                     ).fetchone()
                     if not order:
@@ -607,6 +706,10 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
             validate_form()
             if request.form.get("action") == "status":
                 order = reconcile(order, settings)
+            elif request.form.get("action") == "pay" and order["bulk_stream_keys"] and order["state"] == "ready":
+                error = start_bulk_payment(order, order["payer_phone"], settings)
+                if not error:
+                    return redirect(url_for(".checkout", token=token), code=303)
             elif request.form.get("action") == "pay" and not order["bulk_stream_keys"] and order["state"] in AVAILABLE_STATES:
                 phone = normalize_phone(request.form.get("phone", ""))
                 if not phone:
@@ -614,9 +717,21 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
                 else:
                     start_payment(order_id, phone, settings)
                     return redirect(url_for(".checkout", token=token), code=303)
+        if request.method == "GET" and order["state"] == "pending":
+            refresh_pending(settings, order["bulk_stream_keys"] or [order["stream_key"]])
+        payments = []
+        if order["payment_group"]:
+            with db() as conn:
+                group_rows = conn.execute(
+                    """SELECT id,state,cardinality(bulk_stream_keys) AS stream_count
+                       FROM terminal_stream_licenses WHERE mode=%s AND payment_group=%s ORDER BY bulk_stream_keys[1],id""",
+                    (settings.mode, order["payment_group"]),
+                ).fetchall()
+            payments = [{**row, "token": signature("invite").dumps(row["id"])} for row in group_rows]
         return render_template("stream_licence.html", page="checkout", rows=rows, order=order,
                                purchase_status=STATUS_LABELS.get(order["state"], "Payment under review"),
-                               amount=order_amount(order), csrf=form_token(), error=error, mode=settings.mode)
+                               amount=order_amount(order), csrf=form_token(), error=error, mode=settings.mode,
+                               payments=payments, price=PRICE)
 
     @bp.post("/callback/<token>")
     def callback(token):

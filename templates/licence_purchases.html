@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Successful Licence Purchases</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+<style>
+main { max-width: 1080px; margin: 2rem auto; padding: 0 1rem; }
+.purchase-table { overflow-x: auto; background: white; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 0.7rem; text-align: left; border-bottom: 1px solid #ddd; }
+</style>
+</head>
+<body>
+<main>
+<p><a href="{{ url_for('admin_data_files') }}">Back to Admin Data Files</a></p>
+<h1>Successful Licence Purchases</h1>
+{% if purchases %}
+<div class="purchase-table">
+<table>
+<thead><tr><th>Payment date</th><th>M-PESA phone</th><th>Buyer email</th><th>Streams</th><th>Mode</th><th>Checkout reference</th></tr></thead>
+<tbody>
+{% for purchase in purchases %}
+<tr>
+  <td>{{ purchase.paid_at or 'Unavailable' }}</td>
+  <td>{{ purchase.payer_phone or 'Unavailable for older payment' }}</td>
+  <td>{{ purchase.email }}</td>
+  <td>{{ purchase.stream_count }}</td>
+  <td>{{ purchase.mode|capitalize }}</td>
+  <td>{{ purchase.checkout_id or 'Unavailable' }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% else %}
+<p>No confirmed payments are recorded.</p>
+{% endif %}
+</main>
+</body>
+</html>

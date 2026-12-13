@@ -11,6 +11,8 @@
   const saved = JSON.parse(form.dataset.selection);
   const savedKeys = new Set(JSON.parse(form.dataset.keys));
   const price = Number(form.dataset.price);
+  const streamsPerPayment = Number(form.dataset.streamsPerPayment);
+  let refreshTimer;
   let generation = 0;
   let blocked = false;
   let retryAction;
@@ -24,7 +26,10 @@
     clearAll.disabled = blocked || count === 0;
     const amount = "KES " + (price * count).toLocaleString("en-KE");
     total.textContent = count + (count === 1 ? " stream selected · " : " streams selected · ") + amount;
-    submit.textContent = count ? "Send " + amount + " M-PESA prompt" : "Send M-PESA prompt";
+    const batches = Math.ceil(count / streamsPerPayment);
+    submit.textContent = batches > 1
+      ? "Review " + batches + " M-PESA payments"
+      : count ? "Send " + amount + " M-PESA prompt" : "Send M-PESA prompt";
     submit.disabled = !count || blocked;
   }
 
@@ -45,13 +50,17 @@
     return Boolean(select.value);
   }
 
-  async function loadStreams(version, restore = false) {
+  async function loadStreams(version, restore = false, refresh = false) {
     if (!constituency.value) return;
-    status.textContent = "Loading streams…";
+    if (!refresh) status.textContent = "Loading streams…";
     const {streams} = await getJSON(form.dataset.streams, {
       county: county.value, constituency: constituency.value, ward: ward.value
     });
-    if (version !== generation) return;
+    if (version !== generation || blocked) return;
+    const selected = refresh
+      ? new Set(availableStreams().filter(stream => stream.checked).map(stream => stream.value))
+      : restore ? savedKeys : new Set();
+    const scrollPosition = list.scrollTop;
     const fragment = document.createDocumentFragment();
     for (const stream of streams) {
       const label = document.createElement("label");
@@ -61,7 +70,7 @@
       checkbox.name = "streams";
       checkbox.value = stream.key;
       checkbox.disabled = stream.status !== "Available";
-      checkbox.checked = !checkbox.disabled && restore && savedKeys.has(stream.key);
+      checkbox.checked = !checkbox.disabled && selected.has(stream.key);
       const details = document.createElement("span");
       const area = document.createElement("small");
       const badge = document.createElement("small");
@@ -74,9 +83,20 @@
       fragment.append(label);
     }
     list.replaceChildren(fragment);
+    if (refresh) list.scrollTop = scrollPosition;
     list.hidden = !streams.length;
     status.textContent = streams.length ? "Tick the streams you want to purchase." : "No streams found in this area.";
     updateTotal();
+    if (streams.some(stream => stream.status === "Payment pending")) {
+      refreshTimer = setTimeout(() => {
+        if (!blocked && version === generation) {
+          loadStreams(version, false, true).catch(() => {
+            retryAction = () => loadStreams(version, false, true);
+            retry.hidden = false;
+          });
+        }
+      }, 15000);
+    }
   }
 
   function clear(select) {
@@ -85,6 +105,7 @@
   }
 
   async function update(level, restore = false) {
+    clearTimeout(refreshTimer);
     const version = ++generation;
     retryAction = () => update(level, restore);
     retry.hidden = true;
@@ -124,7 +145,14 @@
   county.addEventListener("change", () => update("county"));
   constituency.addEventListener("change", () => update("constituency"));
   ward.addEventListener("change", () => update("ward"));
-  retry.addEventListener("click", () => retryAction());
+  retry.addEventListener("click", async () => {
+    retry.hidden = true;
+    try {
+      await retryAction();
+    } catch {
+      retry.hidden = false;
+    }
+  });
   function setAllStreams(checked) {
     if (blocked) return;
     for (const stream of availableStreams()) stream.checked = checked;

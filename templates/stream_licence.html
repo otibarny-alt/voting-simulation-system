@@ -72,7 +72,7 @@
   {% elif page == 'bulk' %}
     <p>Choose a constituency and optionally narrow the list to one ward. Tick the streams you want to buy in one checkout.</p>
     {% if mode == 'production' %}<p>Use the same approved email for all selected streams.</p>{% endif %}
-    <form method="post" id="bulk-purchase" data-locations="{{ url_for('.locations') }}" data-streams="{{ url_for('.bulk_streams') }}" data-selection='{{ selection|tojson }}' data-keys='{{ keys|tojson }}' data-price="{{ amount }}">
+    <form method="post" id="bulk-purchase" data-locations="{{ url_for('.locations') }}" data-streams="{{ url_for('.bulk_streams') }}" data-selection='{{ selection|tojson }}' data-keys='{{ keys|tojson }}' data-price="{{ amount }}" data-streams-per-payment="{{ streams_per_payment }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <div class="bulk-controls">
         <label>County<select name="county" required disabled><option value="">Select county</option></select></label>
@@ -97,7 +97,7 @@
     </form>
     <p>To reopen a bulk payment, use the single-stream checkout and select any stream in the order with the same email.</p>
     <p><a href="{{ url_for('.purchase') }}">Single-stream checkout</a></p>
-    <script src="{{ url_for('static', filename='stream_bulk_purchase.js', v='selection-tools') }}" defer></script>
+    <script src="{{ url_for('static', filename='stream_bulk_purchase.js', v='payment-batches') }}" defer></script>
   {% elif page == 'invite' %}
     {% if link %}
       <p>Share this checkout link with the authorized official. Credentials will be sent to the approved email after payment.</p>
@@ -113,11 +113,24 @@
     {% endif %}
     <p><a href="{{ url_for('terminal_credentials_lookup', county=row.county, constituency=row.constituency, ward=row.ward, polling_station=row.polling_station) }}">Back to station credentials</a></p>
   {% elif page == 'checkout' %}
+    {% if payments|length > 1 %}
+      <p>Each payment has its own M-PESA prompt and credentials email. Open a batch and confirm it when you are ready to pay.</p>
+      <ul>{% for payment in payments %}
+        <li><a href="{{ url_for('.checkout', token=payment.token) }}">Batch {{ loop.index }}</a>
+          · {{ payment.stream_count }} streams · KES {{ '{:,}'.format(payment.stream_count * price) }}
+          · {{ 'Purchased' if payment.state == 'paid' else 'Ready to pay' if payment.state == 'ready' else payment.state|capitalize }}{% if payment.id == order.id %} (current){% endif %}</li>
+      {% endfor %}</ul>
+    {% endif %}
     <ul>{% for stream in rows %}<li>{{ stream.stream }} · {{ stream.ward }} · {{ stream.constituency }}</li>{% endfor %}</ul>
     <p class="stream-status" data-status="{{ purchase_status }}">{{ purchase_status }}</p>
     {% if order.state == 'failed' and order.bulk_stream_keys %}
       <p class="notice">Payment was unsuccessful. The streams were released and can be selected again.</p>
       <p><a href="{{ url_for('.bulk_purchase') }}">Return to bulk selection</a></p>
+    {% elif order.state == 'ready' and order.bulk_stream_keys %}
+      <form method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" name="action" value="pay">Send KES {{ '{:,}'.format(amount) }} M-PESA prompt</button>
+      </form>
     {% elif order.state in ['ready', 'failed'] %}
       {% if order.state == 'failed' %}<p class="notice">Payment was unsuccessful. You can request a new prompt.</p>{% endif %}
       <p>The credentials link will be sent to the email address approved by your administrator.</p>
