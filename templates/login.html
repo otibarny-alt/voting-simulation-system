@@ -1,9 +1,5 @@
-<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Senatorial Results Dashboard Login</title>
-<style>body{font-family:Arial;background:#f4f6f8;padding:30px}.card{max-width:420px;margin:80px auto;background:#fff;padding:26px;border-radius:14px;box-shadow:0 4px 20px #0002}.subtitle{color:#555;margin-top:-8px;margin-bottom:18px}input{box-sizing:border-box;width:100%;padding:12px;margin:8px 0;border:1px solid #bbb;border-radius:8px}button{width:100%;padding:12px;background:#222;color:#fff;border:0;border-radius:8px}.msg{background:#fdecec;padding:10px;border-radius:7px}</style></head>
-<body><div class="card"><h2>Senatorial Results Dashboard</h2>
-<p class="subtitle">Authorized access to county senatorial simulation results.</p>
-{% with messages=get_flashed_messages(with_categories=true) %}{% for c,m in messages %}<div class="msg">{{m}}</div>{% endfor %}{% endwith %}
-<form method="post"><input name="username" placeholder="Username" required><input name="password" type="password" placeholder="Password" required><button>Sign In</button></form>
-</div></body></html>
+<!doctype html><link rel=stylesheet href=/static/style.css><meta name=viewport content="width=device-width,initial-scale=1">
+<div class=wrap><div class="card narrow"><img class="candidate-portal-banner" src="{{ party_brand.header_url or url_for('static', filename='odm_orange_voting_banner.png') }}" alt="{{ party_brand.abbreviation }} 2027 Party Primaries Voting System"><nav class="portal-card-nav"><a href="{{url_for('candidate_access')}}">Candidate Access</a></nav><h1>Administrator Login</h1><p><a href="{{url_for('candidate_access')}}">Candidate: view application status or edit your application</a></p>
+{% if error %}<div class=error>{{error}}</div>{% endif %}
+<form method=post><label>Username</label><input name=username required><label>Password</label><input type=password name=password required><button>Login</button></form>
+<p class=muted>TRAINING / SIMULATION SUPPORT PORTAL</p></div></div>
