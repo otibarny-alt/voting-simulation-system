@@ -640,17 +640,53 @@ def register_terminal_licensing(app, db, assignments, admin_logged_in, smtp):
     @bp.get("/admin/purchases")
     def purchases():
         if not admin_logged_in():
-            return redirect(url_for("repository_admin_login", next=request.path))
-        ensure_schema()
-        with db() as conn:
-            rows = conn.execute(
-                """SELECT mode,email,payer_phone,paid_at,checkout_id,
-                          COALESCE(cardinality(bulk_stream_keys),1) AS stream_count
-                   FROM terminal_stream_licenses
-                   WHERE state='paid' AND bulk_order_id IS NULL
-                   ORDER BY paid_at DESC NULLS LAST,id DESC"""
-            ).fetchall()
-        return render_template("licence_purchases.html", purchases=rows)
+            return redirect(url_for("repository_admin_login", next=request.full_path))
+
+        nodes, _ = catalog()
+        fields = (
+            ("county", "County", "All counties"),
+            ("constituency", "Constituency", "All constituencies"),
+            ("ward", "Ward", "All wards"),
+            ("polling_station", "Polling Station", "All polling stations"),
+        )
+        parent = ""
+        filters = []
+        invalid = False
+        for name, label, placeholder in fields:
+            choices = nodes.get(parent, {}) if parent is not None else {}
+            selected = request.args.get(name, "")
+            if selected and selected not in choices:
+                invalid = True
+                selected = ""
+            filters.append({
+                "name": name, "label": label, "placeholder": placeholder, "selected": selected,
+                "choices": sorted(choices.items(), key=lambda item: (item[1].casefold(), item[0])),
+            })
+            parent = selected or None
+
+        rows = []
+        if not invalid:
+            selected_depth = sum(bool(field["selected"]) for field in filters)
+            condition = ""
+            params = ()
+            if selected_depth:
+                last_selected = filters[selected_depth - 1]["selected"]
+                descendants = [last_selected]
+                for _ in range(len(fields) + 1 - selected_depth):
+                    descendants = [key for node in descendants for key in nodes.get(node, {})]
+                condition = "AND (stream_key=ANY(%s::text[]) OR bulk_stream_keys && %s::text[])"
+                params = (descendants, descendants)
+            ensure_schema()
+            with db() as conn:
+                rows = conn.execute(
+                    """SELECT mode,email,payer_phone,paid_at,checkout_id,
+                              COALESCE(cardinality(bulk_stream_keys),1) AS stream_count
+                       FROM terminal_stream_licenses
+                       WHERE state='paid' AND bulk_order_id IS NULL
+                    """ + condition + " ORDER BY paid_at DESC NULLS LAST,id DESC",
+                    params,
+                ).fetchall()
+        return render_template("licence_purchases.html", purchases=rows, filters=filters, invalid_filters=invalid)
 
     @bp.route("/admin", methods=["GET", "POST"])
     def invite():

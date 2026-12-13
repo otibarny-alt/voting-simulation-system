@@ -7,6 +7,10 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <style>
 main { max-width: 1080px; margin: 2rem auto; padding: 0 1rem; }
+.purchase-filters { display: flex; gap: 1rem; flex-wrap: wrap; align-items: end; margin: 1rem 0 1.5rem; }
+.purchase-filters label { display: grid; gap: .35rem; flex: 1 1 185px; font-weight: 600; }
+.purchase-filters select { width: 100%; min-height: 2.5rem; }
+.purchase-filters button { min-height: 2.5rem; padding: .35rem .8rem; }
 .purchase-table { overflow-x: auto; background: white; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 0.7rem; text-align: left; border-bottom: 1px solid #ddd; }
@@ -16,10 +20,26 @@ th, td { padding: 0.7rem; text-align: left; border-bottom: 1px solid #ddd; }
 <main>
 <p><a href="{{ url_for('admin_data_files') }}">Back to Admin Data Files</a></p>
 <h1>Successful Licence Purchases</h1>
-{% if purchases %}
+<form method="get" class="purchase-filters" id="purchase-filters">
+{% for field in filters %}
+  <label>{{ field.label }}
+    <select name="{{ field.name }}"{% if not field.choices %} disabled{% endif %}>
+      <option value="">{{ field.placeholder }}</option>
+      {% for value, label in field.choices %}
+      <option value="{{ value }}"{% if field.selected == value %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+{% endfor %}
+  <button type="submit">Apply filters</button>
+  <a href="{{ url_for('.purchases') }}">Clear filters</a>
+</form>
+{% if invalid_filters %}
+<p role="alert">Select locations in order from county to polling station.</p>
+{% elif purchases %}
 <div class="purchase-table">
 <table>
-<thead><tr><th>Payment date</th><th>M-PESA phone</th><th>Buyer email</th><th>Streams</th><th>Mode</th><th>Checkout reference</th></tr></thead>
+<thead><tr><th>Payment date</th><th>M-PESA phone</th><th>Buyer email</th><th>Streams in payment</th><th>Mode</th><th>Checkout reference</th></tr></thead>
 <tbody>
 {% for purchase in purchases %}
 <tr>
@@ -34,9 +54,21 @@ th, td { padding: 0.7rem; text-align: left; border-bottom: 1px solid #ddd; }
 </tbody>
 </table>
 </div>
+{% elif filters|selectattr('selected')|list %}
+<p>No confirmed payments match the selected location.</p>
 {% else %}
 <p>No confirmed payments are recorded.</p>
 {% endif %}
 </main>
+<script>
+const purchaseFilters = document.getElementById("purchase-filters");
+const locationFilters = Array.from(purchaseFilters.querySelectorAll("select"));
+locationFilters.forEach((select, index) => {
+  select.addEventListener("change", () => {
+    for (const child of locationFilters.slice(index + 1)) child.value = "";
+    purchaseFilters.requestSubmit();
+  });
+});
+</script>
 </body>
 </html>
