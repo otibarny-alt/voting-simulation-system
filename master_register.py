@@ -302,18 +302,27 @@ def apply_membership_change(national_id, request_type, updates, request_id=None)
             if request_type == "new" and existing and existing.get("source_submission_id") != source_ref:
                 raise ValueError("This National ID is already present in the master voters register.")
             values = dict(existing or {})
+            fill_blank_only = request_type == "edit" and updates.get("_fill_blank_only") is True
             for request_key, database_key in mapping.items():
+                if fill_blank_only:
+                    if not str(updates.get(request_key) or "").strip():
+                        continue
+                    if str(values.get(database_key) or "").strip():
+                        if existing.get("source_submission_id") == source_ref and str(values[database_key]).strip() == str(updates[request_key]).strip():
+                            continue
+                        raise ValueError("A field was filled in another session. Reload your voter details.")
                 if request_key in updates:
                     values[database_key] = str(updates.get(request_key) or "").strip()
             if request_type == "new" and not str(values.get("serial_no") or "").strip():
                 raise ValueError("This new membership request has no generated serial number.")
-            if not str(values.get("party_membership_number") or "").strip():
+            if not fill_blank_only and not str(values.get("party_membership_number") or "").strip():
                 values["party_membership_number"] = "ODM" + national_id
-            values["full_name"] = " ".join(
-                str(values.get(key) or "").strip()
-                for key in ("first_name", "middle_name", "surname")
-                if str(values.get(key) or "").strip()
-            )
+            if not fill_blank_only or any(updates.get(key) for key in ("first_name", "middle_name", "surname")):
+                values["full_name"] = " ".join(
+                    str(values.get(key) or "").strip()
+                    for key in ("first_name", "middle_name", "surname")
+                    if str(values.get(key) or "").strip()
+                )
             columns = (
                 "serial_no", "party_membership_number", "first_name", "middle_name", "surname",
                 "full_name", "phone", "gender", "date_of_birth", "county", "constituency",

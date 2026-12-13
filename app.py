@@ -2140,6 +2140,8 @@ def publish_membership_change_to_dashboard_tallies(request_row):
  request_type=str(request_row.get("request_type") or "").strip().lower()
  new_data=dict(request_row.get("request_data") or {})
  old_data=dict(request_row.get("original_data") or {})
+ if new_data.get("_fill_blank_only") is True:
+  new_data={**old_data,**new_data}
  fields=("county","constituency","ward")
  # Canonicalize through the same county_main hierarchy used by the register.
  # Polling station/ward can therefore recover a blank or legacy county label.
@@ -6756,17 +6758,6 @@ MEMBERSHIP_SELF_SERVICE_FIELDS=(
  "member_passport_photo",
 )
 
-# Existing members may correct only contact, photo, and assigned-location data.
-# Identity fields are preserved from the authoritative register even if a
-# malicious client adds altered values to the POST request.
-MEMBERSHIP_EXISTING_EDITABLE_FIELDS=(
- "phone_no","county","constituency","ward","poll_station",
- "poll_station_code","member_passport_photo",
-)
-MEMBERSHIP_LOCKED_IDENTITY_FIELDS=(
- "odm_membership_no","first_name","middle_name","surname","dob","gender",
-)
-
 MEMBERSHIP_SERIAL_DIGITS=8
 
 MEMBERSHIP_IMAGE_FIELDS={
@@ -6947,20 +6938,22 @@ def approve_membership_request(request_id,reviewer):
     raise ValueError("Membership request was not found.")
    if request_row["status"]!="pending":
     raise ValueError("This membership request has already been reviewed.")
-   requested_phone=clean_phone((request_row.get("request_data") or {}).get("phone_no"))
-   if not requested_phone:
+   updates=request_row.get("request_data") or {}
+   fill_blank_only=request_row["request_type"]=="edit" and updates.get("_fill_blank_only") is True
+   requested_phone=clean_phone(updates.get("phone_no"))
+   if not requested_phone and not fill_blank_only:
     raise ValueError("This membership request has no valid phone number.")
    # Recheck at approval time in case the number was assigned after this
    # request was submitted. Other pending requests do not block the first
    # valid approval; subsequent approvals will then see the approved owner.
-   assert_membership_phone_available(cur,requested_phone,request_row["national_id"],include_pending=False)
+   if requested_phone:
+    assert_membership_phone_available(cur,requested_phone,request_row["national_id"],include_pending=False)
    candidate_locked,candidate_lock_error=candidate_registration_lock(request_row["national_id"])
    if candidate_lock_error:
     raise RuntimeError(candidate_lock_error)
    if candidate_locked:
     raise ValueError("Membership changes cannot be approved because this National ID has registered as a candidate.")
    if master_register.configured():
-    updates=request_row.get("request_data") or {}
     if request_row["request_type"]=="new":
      updates["odm_membership_no"]=active_party_brand()["membership_prefix"]+request_row["national_id"]
     master_register.apply_membership_change(
@@ -6983,7 +6976,6 @@ def approve_membership_request(request_id,reviewer):
    if "serial_no" not in headers:
     headers.append("serial_no")
    rows=[]; matched=False; national_id=request_row["national_id"]
-   updates=request_row.get("request_data") or {}
    if request_row["request_type"]=="new":
     updates["odm_membership_no"]=active_party_brand()["membership_prefix"]+national_id
     if not str(updates.get("serial_no") or "").strip():
@@ -6994,6 +6986,11 @@ def approve_membership_request(request_id,reviewer):
      if request_row["request_type"]=="new":
       raise ValueError("This National ID was added to the membership CSV while the request was pending.")
      for key in MEMBERSHIP_SELF_SERVICE_FIELDS:
+      if fill_blank_only:
+       if key not in updates or not str(updates[key] or "").strip():
+        continue
+       if str(row.get(key) or "").strip():
+        raise ValueError("A field was filled in another session. Reload your voter details.")
       row[key]=str(updates.get(key,"")).strip()
      row["national_id_no"]=national_id
      matched=True
@@ -9020,7 +9017,7 @@ def membership_application():
  try:
   current=membership_source_row(national_id)
  except Exception as exc:
-  return render_template("membership_application.html",national_id=national_id,current={},values={},latest=None,csrf_token=session.get("membership_csrf",""),error=str(exc),message=None),502
+  return render_template("membership_application.html",national_id=national_id,current={},values={},editable_fields=(),latest=None,csrf_token=session.get("membership_csrf",""),error=str(exc),message=None),502
  latest,approval_db_error=optional_latest_membership_request(national_id)
  token=session.get("membership_csrf") or secrets.token_urlsafe(32)
  session["membership_csrf"]=token
@@ -9033,7 +9030,7 @@ def membership_application():
   request_values=latest["request_data"]
   if not current:
    values.update(request_values)
-  else:
+  elif latest.get("status")=="approved":
    # Older master-register imports may predate the DOB, gender and passport
    # columns. Preserve the authoritative master row, but repair its blank
    # presentation fields from the member's most recent saved request.
@@ -9049,6 +9046,11 @@ def membership_application():
   for key in ("dob","gender","member_passport_photo"):
    if not str(values.get(key) or "").strip() and str(legacy.get(key) or "").strip():
     values[key]=legacy[key]
+ editable_fields={key for key in MEMBERSHIP_SELF_SERVICE_FIELDS
+                  if not current or not str(values.get(key) or "").strip()}
+ editable_fields.difference_update(("odm_membership_no","poll_station_code"))
+ if candidate_locked or candidate_lock_error:
+  editable_fields.clear()
  if values.get("dob"):
   values["dob"]=normalize_membership_dob(values.get("dob"))
  values["gender"]=str(values.get("gender") or "").strip().upper()
@@ -9064,52 +9066,65 @@ def membership_application():
   elif candidate_lock_error:
    error=candidate_lock_error
   else:
-   accepted_fields=MEMBERSHIP_EXISTING_EDITABLE_FIELDS if current else MEMBERSHIP_SELF_SERVICE_FIELDS
-   submitted={key:str(request.form.get(key) or "").strip() for key in accepted_fields if key not in MEMBERSHIP_IMAGE_FIELDS}
-   for key in MEMBERSHIP_IMAGE_FIELDS:
-    submitted[key]=str((current or {}).get(key) or "").strip()
-   if current:
-    for key in MEMBERSHIP_LOCKED_IDENTITY_FIELDS:
-     submitted[key]=str(current.get(key) or "").strip()
-   submitted["phone_no"]=clean_phone(submitted["phone_no"])
-   submitted["dob"]=normalize_membership_dob(submitted.get("dob"))
-   submitted["gender"]=str(submitted.get("gender") or "").strip().upper()
+   submitted={key:str(request.form.get(key) or "").strip()
+              for key in editable_fields if key not in MEMBERSHIP_IMAGE_FIELDS}
+   for key,normalize in (("phone_no",clean_phone),("dob",normalize_membership_dob),
+                         ("gender",str.upper)):
+    if submitted.get(key):
+     normalized=normalize(submitted[key])
+     if normalized:
+      submitted[key]=normalized
    if not current:
-    submitted["odm_membership_no"]=active_party_brand()["membership_prefix"]+national_id
+    submitted["odm_membership_no"]=values["odm_membership_no"]
+    submitted["poll_station_code"]=str(request.form.get("poll_station_code") or "").strip()
+   elif submitted.get("poll_station") and not str(values.get("poll_station_code") or "").strip():
+    ward=norm_key(submitted.get("ward") or values.get("ward") or "")
+    station=norm_key(submitted["poll_station"])
+    codes={option["poll_station_code"] for option in _hierarchy_cache()["poll_stations"].get(ward,[])
+           if station in (norm_key(option["name"]),norm_key(option["label"])) and option["poll_station_code"]}
+    if len(codes)==1:
+     submitted["poll_station_code"]=codes.pop()
+   if current:
+    submitted={key:value for key,value in submitted.items() if value}
    values.update(submitted)
+   uploads={key:request.files.get(form_name) for key,(form_name,_) in MEMBERSHIP_IMAGE_FIELDS.items()
+            if key in editable_fields}
+   uploads={key:upload for key,upload in uploads.items() if upload and upload.filename}
    required_labels={
     "phone_no":"Phone number","odm_membership_no":"Party registration number",
     "first_name":"First name","surname":"Surname","dob":"Date of Birth","gender":"Gender","county":"County",
     "constituency":"Constituency","ward":"Ward","poll_station":"Polling station",
    }
-   missing=[label for key,label in required_labels.items() if not submitted.get(key)]
+   missing=[label for key,label in required_labels.items() if not current and not submitted.get(key)]
    if not current:
     for key,(form_name,label) in MEMBERSHIP_IMAGE_FIELDS.items():
-     upload=request.files.get(form_name)
-     if not upload or not upload.filename:
+     if key not in uploads:
       missing.append(label)
    if missing:
     error="Complete the following fields: "+", ".join(missing)+"."
-   elif not re.fullmatch(r"0\d{9}",submitted["phone_no"]):
+   elif current and not submitted and not uploads:
+    error="Enter a value in at least one blank field before saving."
+   elif submitted.get("phone_no") and not re.fullmatch(r"0\d{9}",submitted["phone_no"]):
     error="Enter a valid phone number."
-   elif not membership_dob_is_eligible(submitted["dob"]):
+   elif submitted.get("dob") and not membership_dob_is_eligible(submitted["dob"]):
     error="The applicant must be at least 18 years old and less than 100 years old on the application date."
-   elif submitted["gender"] not in ("MALE","FEMALE"):
+   elif submitted.get("gender") and submitted["gender"] not in ("MALE","FEMALE"):
     error="Select a valid gender."
    else:
     try:
      init_membership_request_db()
-     for key,(form_name,label) in MEMBERSHIP_IMAGE_FIELDS.items():
-      upload=request.files.get(form_name)
-      if upload and upload.filename:
-       submitted[key]=upload_membership_image(upload,national_id,form_name)
+     for key,upload in uploads.items():
+      submitted[key]=upload_membership_image(upload,national_id,MEMBERSHIP_IMAGE_FIELDS[key][0])
+     if current:
+      submitted["_fill_blank_only"]=True
      request_type="edit" if current else "new"
      with membership_request_db() as conn:
       with conn.cursor() as cur:
        # Validate and reserve the phone/serial before recording the change.
        # The request row remains as an audit trail, but it is applied
        # automatically immediately after this transaction commits.
-       assert_membership_phone_available(cur,submitted["phone_no"],national_id)
+       if submitted.get("phone_no"):
+        assert_membership_phone_available(cur,submitted["phone_no"],national_id)
        if request_type=="new":
         submitted["serial_no"]=generate_unique_membership_serial(cur)
        cur.execute("""INSERT INTO membership_change_requests
@@ -9127,7 +9142,7 @@ def membership_application():
      app.logger.exception("Membership request submission failed")
      error="Voter details were not saved: "+str(exc)
  minimum_dob,maximum_dob=membership_dob_bounds()
- return render_template("membership_application.html",national_id=national_id,current=current or {},values=values,latest=latest,csrf_token=token,error=error,message=message,candidate_locked=candidate_locked,candidate_lock_error=candidate_lock_error,minimum_dob=minimum_dob.isoformat(),maximum_dob=maximum_dob.isoformat())
+ return render_template("membership_application.html",national_id=national_id,current=current or {},values=values,editable_fields=editable_fields,latest=latest,csrf_token=token,error=error,message=message,candidate_locked=candidate_locked,candidate_lock_error=candidate_lock_error,minimum_dob=minimum_dob.isoformat(),maximum_dob=maximum_dob.isoformat())
 
 
 @app.post("/membership/logout")
