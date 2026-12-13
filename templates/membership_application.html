@@ -1,25 +1,40 @@
 <!doctype html>
 <html lang="en"><head>
  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
- <title>My Membership Registration</title>
+ <title>My Voter Registration</title>
  <link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}">
  <style>
  .member-page{max-width:1000px;margin:28px auto;padding:0 18px}.member-card{background:#fff;border:1px solid #ddd;border-radius:16px;padding:26px}.member-grid{display:grid;grid-template-columns:repeat(2,minmax(240px,1fr));gap:16px 22px}.member-field label{display:block;font-weight:800;margin-bottom:6px}.member-field input,.member-field select{width:100%;background:#fff}.wide{grid-column:1/-1}.notice{padding:13px;border-radius:9px;margin:14px 0}.success{background:#e7f7eb;border:1px solid #44945a}.error{background:#fdecec;border:1px solid #c52b37;color:#8b1520}.pending{background:#fff2d8;border:1px solid #ef7d00}.approved{background:#e7f7eb;border:1px solid #218b41}.rejected{background:#fdecec;border:1px solid #c52b37}.edit-lock{background:#eef5ff;border:1px solid #4b87c5}.form-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:22px}.save{background:#ef7d00;color:#111;font-weight:800}.unlock{background:#1769aa;font-weight:800}.cancel-edit{background:#fff;color:#111;border:2px solid #555}.logout{display:inline}.readonly-id{background:#eee!important}.help{font-size:.9rem;color:#606873;margin-top:4px}.photo-preview{display:block;width:220px;height:160px;margin:10px 0;border:2px solid #bbb;border-radius:10px;background:#f4f4f4;object-fit:contain}.photo-placeholder{display:flex;width:220px;height:160px;margin:10px 0;border:2px dashed #aaa;border-radius:10px;background:#f4f4f4;align-items:center;justify-content:center;text-align:center;color:#666}.member-field input:disabled,.member-field select:disabled{background:#edf0f2;color:#343a40;opacity:1;cursor:not-allowed}@media(max-width:680px){.member-grid{grid-template-columns:1fr}.wide{grid-column:auto}}
+ .voter-header,.member-page{font-size:1.125rem;line-height:1.5}
+ .member-card h1{font-size:clamp(1.9rem,4vw,2.5rem);line-height:1.2;margin:0 0 1rem}
+ .member-field input:not([type=hidden]),.member-field select{box-sizing:border-box;font:inherit;min-height:2.8rem;padding:.5rem .65rem;border:1px solid #87919c;border-radius:7px}
+ .member-field .help{font-size:1rem;line-height:1.4}
+ .form-actions button,.voter-header button{font-size:1.05rem}
+ .member-field{min-width:0}
+ .photo-zoom-trigger{display:inline-grid;gap:.4rem;justify-items:center;margin:.5rem 0;padding:.45rem .65rem;color:#111;background:#fff;border:1px solid #87919c;border-radius:10px;font:inherit;cursor:zoom-in}
+ .photo-zoom-trigger[hidden]{display:none}
+ .photo-zoom-trigger:focus-visible{outline:3px solid #1769aa;outline-offset:3px}
+ .photo-zoom-trigger .photo-preview{width:min(220px,65vw);max-width:100%;margin:0;border:0}
+ .photo-dialog{box-sizing:border-box;width:min(94vw,850px);max-height:92vh;padding:1rem;border:1px solid #87919c;border-radius:12px;background:#fff}
+ .photo-dialog::backdrop{background:#000b}
+ .photo-dialog h2{margin:.25rem 0 .75rem;font-size:1.35rem}
+ .photo-dialog img{display:block;width:100%;height:auto;max-height:72vh;object-fit:contain}
+ @media(max-width:680px){.member-page{padding:0 12px}.member-card{padding:16px}}
  </style>
 </head><body>
-<header><b>Party Membership Registration Portal</b><form class="logout" method="post" action="{{ url_for('membership_logout') }}"><button type="submit">Exit Private Page</button></form></header>
+<header class="voter-header"><b>Voter Registration Portal</b><form class="logout" method="post" action="{{ url_for('membership_logout') }}"><button type="submit">Exit Private Page</button></form></header>
 <main class="member-page"><section class="member-card">
- <h1>{% if current %}My Membership Details{% else %}New Membership Registration{% endif %}</h1>
- <div class="notice {% if current %}approved{% else %}pending{% endif %}"><b>National ID:</b> {{ national_id }} · {% if current %}Membership record found in the active voters register.{% else %}No active membership record was found. Complete the form to register immediately.{% endif %}</div>
+ <h1>{% if current %}My Voter Details{% else %}New Voter Registration{% endif %}</h1>
+ <div class="notice {% if current %}approved{% else %}pending{% endif %}"><b>National ID:</b> {{ national_id }} · {% if current %}Voter record found in the active voters register.{% else %}No active voter record was found. Complete the form to register immediately.{% endif %}</div>
  {% if latest and latest.status == 'approved' %}<div class="notice approved"><b>Latest update: SAVED</b> — applied to the active voters register on {{ latest.reviewed_at }}.</div>{% elif latest and latest.status == 'rejected' %}<div class="notice rejected"><b>Earlier update: NOT SAVED</b> — {{ latest.rejection_reason }}</div>{% endif %}
  {% if current and not candidate_locked and not candidate_lock_error %}<div id="edit-lock-notice" class="notice edit-lock"><b>Details locked:</b> Your saved information is protected from accidental changes. Select <b>Unlock Details for Editing</b> only when you intend to submit corrections.</div>{% endif %}
- {% if candidate_locked %}<div class="notice error"><b>Membership changes are not permitted</b> because this National ID has registered as a candidate for election.</div>{% elif candidate_lock_error %}<div class="notice error">{{ candidate_lock_error }}</div>{% endif %}
+ {% if candidate_locked %}<div class="notice error"><b>Voter details cannot be changed</b> because this National ID has registered as a candidate for election.</div>{% elif candidate_lock_error %}<div class="notice error">{{ candidate_lock_error }}</div>{% endif %}
  {% if message %}<div class="notice success">{{ message }}</div>{% endif %}{% if error %}<div class="notice error">{{ error }}</div>{% endif %}
  <form method="post" enctype="multipart/form-data">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="poll_station_code" id="poll_station_code" value="{{ values.get('poll_station_code','') }}">
   <div class="member-grid">
    <div class="member-field"><label>National ID</label><input class="readonly-id" value="{{ national_id }}" readonly></div>
-   <div class="member-field"><label for="phone_no">Phone number</label><input data-member-editable id="phone_no" name="phone_no" value="{{ values.get('phone_no','') }}" inputmode="tel" autocomplete="off" data-lpignore="true" data-1p-ignore="true" required {% if current %}disabled{% endif %}><div class="help">A phone number can belong to only one member. Duplicate phone numbers are not accepted.</div></div>
+   <div class="member-field"><label for="phone_no">Phone number</label><input data-member-editable id="phone_no" name="phone_no" value="{{ values.get('phone_no','') }}" inputmode="tel" autocomplete="off" data-lpignore="true" data-1p-ignore="true" required {% if current %}disabled{% endif %}><div class="help">A phone number can belong to only one voter. Duplicate phone numbers are not accepted.</div></div>
    <div class="member-field"><label for="odm_membership_no">Party registration number</label><input id="odm_membership_no" name="odm_membership_no" value="{{ values.get('odm_membership_no','') }}" required readonly class="readonly-id"><div class="help">Generated from your National ID and cannot be changed.</div></div>
    <div class="member-field"><label for="first_name">First name</label><input {% if not current %}data-member-editable{% endif %} id="first_name" name="first_name" value="{{ values.get('first_name','') }}" required {% if current %}readonly class="readonly-id"{% endif %}></div>
    <div class="member-field"><label for="middle_name">Middle name</label><input {% if not current %}data-member-editable{% endif %} id="middle_name" name="middle_name" value="{{ values.get('middle_name','') }}" {% if current %}readonly class="readonly-id"{% endif %}></div>
@@ -30,15 +45,20 @@
    <div class="member-field"><label for="constituency">Constituency</label><select data-member-editable id="constituency" name="constituency" data-current="{{ values.get('constituency','') }}" required {% if current %}disabled{% endif %}></select></div>
    <div class="member-field"><label for="ward">Ward</label><select data-member-editable id="ward" name="ward" data-current="{{ values.get('ward','') }}" required {% if current %}disabled{% endif %}></select></div>
    <div class="member-field"><label for="poll_station">Polling station</label><select data-member-editable id="poll_station" name="poll_station" data-current="{{ values.get('poll_station','') }}" required {% if current %}disabled{% endif %}></select><div class="help">Polling station code: <span id="station-code-label">{{ values.get('poll_station_code','') or '—' }}</span></div></div>
-   <div class="member-field wide"><label for="passport_photo">Passport Photo</label><img id="passport-photo-preview" class="photo-preview" {% if values.get('member_passport_photo') %}src="{{ url_for('membership_self_photo',kind='passport') }}" alt="Saved passport photo"{% else %}alt="Selected passport photo preview" hidden{% endif %}><input data-member-editable id="passport_photo" name="passport_photo" type="file" accept="image/jpeg,image/png,image/webp" {% if not current %}required{% else %}disabled{% endif %}><div class="help">{% if values.get('member_passport_photo') %}Current file: {{ values.get('member_passport_photo') }}. Upload only to replace it.{% else %}Upload a clear passport-style photograph for voter verification.{% endif %}</div></div>
+   <div class="member-field wide"><label for="passport_photo">Passport Photo</label><button id="passport-photo-zoom" class="photo-zoom-trigger" type="button" aria-haspopup="dialog" aria-controls="passport-photo-dialog"{% if not values.get('member_passport_photo') %} hidden{% endif %}><img id="passport-photo-preview" class="photo-preview" {% if values.get('member_passport_photo') %}src="{{ url_for('membership_self_photo',kind='passport') }}" alt="Saved passport photo"{% else %}alt="Selected passport photo preview"{% endif %}><span>Enlarge passport photo</span></button><input data-member-editable id="passport_photo" name="passport_photo" type="file" accept="image/jpeg,image/png,image/webp" {% if not current %}required{% else %}disabled{% endif %}><div class="help">{% if values.get('member_passport_photo') %}Current file: {{ values.get('member_passport_photo') }}. Upload only to replace it.{% else %}Upload a clear passport-style photograph for voter verification.{% endif %}</div></div>
   </div>
   <div class="form-actions">
    {% if current and not candidate_locked and not candidate_lock_error %}<button id="unlock-edit" class="unlock" type="button">Unlock Details for Editing</button><button id="cancel-edit" class="cancel-edit" type="button" hidden>Cancel Editing</button>{% endif %}
-   <button id="submit-request" class="save" type="submit" {% if current or candidate_locked or candidate_lock_error %}disabled{% endif %}>Save Membership Details</button>
+   <button id="submit-request" class="save" type="submit" {% if current or candidate_locked or candidate_lock_error %}disabled{% endif %}>Save Voter Details</button>
    {% if not current %}<button type="reset" class="secondary">Cancel Unsaved Changes</button>{% endif %}
   </div>
  </form>
 </section></main>
+<dialog id="passport-photo-dialog" class="photo-dialog" aria-labelledby="passport-photo-title">
+ <form method="dialog"><button type="submit" autofocus>Close</button></form>
+ <h2 id="passport-photo-title">Passport photo</h2>
+ <img id="passport-photo-enlarged" alt="Enlarged passport photo">
+</dialog>
 <script>
 const controls={county:document.getElementById('county'),constituency:document.getElementById('constituency'),ward:document.getElementById('ward'),poll_station:document.getElementById('poll_station')};
 async function load(level,select,parent,current){select.innerHTML='<option value="">Loading…</option>';const q=new URLSearchParams({level});if(parent)q.set('parent',parent);const res=await fetch('/api/hierarchy?'+q);const data=await res.json();select.innerHTML='<option value="">Select '+level.replace('_',' ')+'</option>';for(const row of data.rows||[]){const option=document.createElement('option');option.value=row.name;option.textContent=row.label||row.name;option.dataset.code=row.poll_station_code||'';if(String(row.name).toLowerCase()===String(current).toLowerCase()||String(row.label).toLowerCase()===String(current).toLowerCase())option.selected=true;select.appendChild(option)}}
@@ -49,8 +69,21 @@ controls.constituency.addEventListener('change',async()=>{await load('wards',con
 controls.ward.addEventListener('change',async()=>{await load('stations',controls.poll_station,controls.ward.value,'');setCode()});controls.poll_station.addEventListener('change',setCode);initialize();
 const memberForm=document.querySelector('.member-card form[method="post"]');const editableFields=[...document.querySelectorAll('[data-member-editable]')];const unlockButton=document.getElementById('unlock-edit');const cancelButton=document.getElementById('cancel-edit');const submitButton=document.getElementById('submit-request');
 const passportPreview=document.getElementById('passport-photo-preview');const savedPassportPreviewSource=passportPreview?.getAttribute('src')||'';
-function bindPassportPhotoPreview(){const input=document.getElementById('passport_photo');input?.addEventListener('change',()=>{const file=input.files?.[0];if(passportPreview?.dataset.objectUrl){URL.revokeObjectURL(passportPreview.dataset.objectUrl);delete passportPreview.dataset.objectUrl}if(!file){restorePhotoPreviews();return}const objectUrl=URL.createObjectURL(file);passportPreview.dataset.objectUrl=objectUrl;passportPreview.src=objectUrl;passportPreview.hidden=false})}
-function restorePhotoPreviews(){if(passportPreview?.dataset.objectUrl){URL.revokeObjectURL(passportPreview.dataset.objectUrl);delete passportPreview.dataset.objectUrl}if(savedPassportPreviewSource){passportPreview.src=savedPassportPreviewSource;passportPreview.hidden=false}else if(passportPreview){passportPreview.removeAttribute('src');passportPreview.hidden=true}}
+function bindPassportPhotoPreview(){const input=document.getElementById('passport_photo');input?.addEventListener('change',()=>{const file=input.files?.[0];if(passportPreview?.dataset.objectUrl){URL.revokeObjectURL(passportPreview.dataset.objectUrl);delete passportPreview.dataset.objectUrl}if(!file){restorePhotoPreviews();return}const objectUrl=URL.createObjectURL(file);passportPreview.dataset.objectUrl=objectUrl;passportPreview.src=objectUrl;passportZoom.hidden=false})}
+function restorePhotoPreviews(){if(passportPreview?.dataset.objectUrl){URL.revokeObjectURL(passportPreview.dataset.objectUrl);delete passportPreview.dataset.objectUrl}if(savedPassportPreviewSource){passportPreview.src=savedPassportPreviewSource;passportZoom.hidden=false}else if(passportPreview){passportPreview.removeAttribute('src');passportZoom.hidden=true}}
+const passportZoom=document.getElementById('passport-photo-zoom');
+const passportDialog=document.getElementById('passport-photo-dialog');
+const enlargedPassport=document.getElementById('passport-photo-enlarged');
+passportZoom.addEventListener('click',()=>{
+ if(!passportPreview.getAttribute('src'))return;
+ enlargedPassport.src=passportPreview.src;
+ passportDialog.showModal();
+});
+passportDialog.addEventListener('close',()=>{
+ enlargedPassport.removeAttribute('src');
+ passportZoom.focus();
+});
+memberForm.addEventListener('reset',restorePhotoPreviews);
 bindPassportPhotoPreview();
 function setEditLocked(locked){editableFields.forEach(field=>field.disabled=locked);if(unlockButton)unlockButton.hidden=!locked;if(cancelButton)cancelButton.hidden=locked;if(submitButton)submitButton.disabled=locked;const notice=document.getElementById('edit-lock-notice');if(notice)notice.innerHTML=locked?'<b>Details locked:</b> Your saved information is protected from accidental changes. Select <b>Unlock Details for Editing</b> only when you intend to submit corrections.':'<b>Editing unlocked:</b> Review every change carefully, then save it directly to the active voters register or cancel editing.'}
 unlockButton?.addEventListener('click',()=>{setEditLocked(false);document.getElementById('phone_no')?.focus()});

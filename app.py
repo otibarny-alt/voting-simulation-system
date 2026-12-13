@@ -635,7 +635,7 @@ def apply_party_branding_to_html(response):
   }})();</script>
   <script id="render-fallback-worker">if("serviceWorker" in navigator){{window.addEventListener("load",()=>navigator.serviceWorker.register("/service-worker-v23-213.js",{{scope:"/"}}).catch(()=>{{}}));}}</script>'''
   html=html.replace("</head>",addon+"</head>")
-  if request.endpoint!="membership_portal" and 'id="global-main-dashboard-link"' not in html:
+  if request.endpoint not in {"membership_portal","membership_application"} and 'id="global-main-dashboard-link"' not in html:
    licence_link=""
    if app.jinja_env.globals["terminal_licences_enabled"]() and not request.path.startswith("/stream-licences"):
     licence_link=f'<a id="global-terminal-licence-link" href="{url_for("terminal_licensing.purchase")}">Terminals License</a>'
@@ -9060,7 +9060,7 @@ def membership_application():
   if not supplied or not hmac.compare_digest(supplied,token):
    error="Security token expired. Reload the page and try again."
   elif candidate_locked:
-   error="Membership changes are not permitted because this National ID has registered as a candidate."
+   error="Voter details cannot be changed because this National ID has registered as a candidate."
   elif candidate_lock_error:
    error=candidate_lock_error
   else:
@@ -9119,13 +9119,13 @@ def membership_application():
        request_id=int(cur.fetchone()["id"])
       conn.commit()
      approval_target=approve_membership_request(request_id,"automatic membership registration")
-     serial_note=(" Your membership serial number is "+submitted["serial_no"]+".") if request_type=="new" else ""
-     destination=("active voters register" if approval_target=="postgresql_master_register" else "membership register")
-     session["membership_message"]="Your membership details were saved and are now active in the "+destination+"."+serial_note
+     serial_note=(" Your voter serial number is "+submitted["serial_no"]+".") if request_type=="new" else ""
+     destination=("active voters register" if approval_target=="postgresql_master_register" else "voters register")
+     session["membership_message"]="Your voter details were saved and are now active in the "+destination+"."+serial_note
      return redirect(url_for("membership_application"))
     except Exception as exc:
      app.logger.exception("Membership request submission failed")
-     error="Membership details were not saved: "+str(exc)
+     error="Voter details were not saved: "+str(exc)
  minimum_dob,maximum_dob=membership_dob_bounds()
  return render_template("membership_application.html",national_id=national_id,current=current or {},values=values,latest=latest,csrf_token=token,error=error,message=message,candidate_locked=candidate_locked,candidate_lock_error=candidate_lock_error,minimum_dob=minimum_dob.isoformat(),maximum_dob=maximum_dob.isoformat())
 
