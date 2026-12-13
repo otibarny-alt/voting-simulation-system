@@ -635,7 +635,7 @@ def apply_party_branding_to_html(response):
   }})();</script>
   <script id="render-fallback-worker">if("serviceWorker" in navigator){{window.addEventListener("load",()=>navigator.serviceWorker.register("/service-worker-v23-213.js",{{scope:"/"}}).catch(()=>{{}}));}}</script>'''
   html=html.replace("</head>",addon+"</head>")
-  if 'id="global-main-dashboard-link"' not in html:
+  if request.endpoint!="membership_portal" and 'id="global-main-dashboard-link"' not in html:
    licence_link=""
    if app.jinja_env.globals["terminal_licences_enabled"]() and not request.path.startswith("/stream-licences"):
     licence_link=f'<a id="global-terminal-licence-link" href="{url_for("terminal_licensing.purchase")}">Terminals License</a>'
