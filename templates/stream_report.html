@@ -6,6 +6,10 @@
 <div class="no-print opening-report-actions">
  <button type="button" onclick="window.print()">Print A4 Report</button>
  <button type="button" class="email-opening-report" onclick="emailOpeningReport(this)">Email Opening Report</button>
+ {% if opening_email_token %}
+ <button type="button" class="email-opening-report" id="send-opening-to-aspirants">Send Opening Report to Aspirants</button>
+ <p id="opening-aspirant-email-status" role="status"></p>
+ {% endif %}
 </div>
 {% if report_header_image_url %}
 <div class="print-report-header"><img src="{{report_header_image_url}}" alt="Report Header"></div>
@@ -106,3 +110,44 @@ async function emailOpeningReport(button){
  );
 })();
 </script>
+
+{% if opening_email_token %}
+<script>
+(() => {
+ const button = document.getElementById('send-opening-to-aspirants');
+ const status = document.getElementById('opening-aspirant-email-status');
+ async function send(retry) {
+  button.disabled = true;
+  status.textContent = 'Checking opening report delivery…';
+  try {
+   const response = await fetch({{ url_for('email_opening_report_to_aspirants')|tojson }}, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+     token: {{ opening_email_token|tojson }},
+     poll_station: {{ row["poll_station"]|tojson }},
+     stream: {{ row["stream"]|tojson }},
+     session_date: {{ row["session_date"]|tojson }},
+     retry
+    })
+   });
+   const result = await response.json();
+   if (!response.ok || !result.ok) throw new Error(result.error || 'Opening report email could not finish.');
+   if (result.busy) {
+    status.textContent = 'Sending is already in progress. Check again in a moment.';
+    return;
+   }
+   status.textContent = 'Opening report email: ' + (result.sent + result.already_sent) +
+    ' accepted by the mail server, ' + result.remaining + ' awaiting retry, ' +
+    result.missing + ' aspirants without a valid registered email.';
+  } catch (error) {
+   status.textContent = error.message || 'Opening report email could not finish.';
+  } finally {
+   button.disabled = false;
+  }
+ }
+ button.addEventListener('click', () => send(true));
+ send(false);
+})();
+</script>
+{% endif %}
