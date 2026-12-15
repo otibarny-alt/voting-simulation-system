@@ -14,6 +14,14 @@
  <button id="repository-sync-retry" type="button" style="display:none" onclick="depositAllClosedReports()">Retry Failed Reports</button>
 </div>
 
+<div class="card no-print" id="aspirant-result-delivery">
+ <h2>Results Email to Aspirants</h2>
+ <p>Each aspirant receives the saved report for their own contest.</p>
+ <p id="aspirant-result-status" role="status">Waiting for reports to be saved.</p>
+ <ul id="aspirant-result-details" aria-label="Delivery status by contest"></ul>
+ <button id="aspirant-result-retry" type="button" disabled>Retry Aspirant Result Emails</button>
+</div>
+
 {% for s in sections %}
 <div class="card tally-section" id="tally-{{s.key}}">
 {% if report_header_image_url %}
@@ -321,6 +329,67 @@ async function depositOneClosedReport(section, attempt=1){
 
 const savedReportSections=new Map();
 
+let sendingAspirantResults=false;
+let checkNewlySavedResults=false;
+async function sendSavedResultsToAspirants(retry){
+  if(sendingAspirantResults){
+    checkNewlySavedResults=true;
+    return;
+  }
+  const reports=[...savedReportSections.values()].filter(report=>!report.skipped);
+  const button=document.getElementById('aspirant-result-retry');
+  const status=document.getElementById('aspirant-result-status');
+  const details=document.getElementById('aspirant-result-details');
+  if(!reports.length){
+    status.textContent='No saved reports are available to email.';
+    return;
+  }
+  sendingAspirantResults=true;
+  button.disabled=true;
+  status.textContent='Checking result email delivery…';
+  details.replaceChildren();
+  let outstanding=false;
+  try {
+    for(const report of reports){
+      const item=document.createElement('li');
+      details.append(item);
+      item.textContent=report.title+': checking delivery…';
+      try {
+        const response=await fetch({{ url_for('email_tally_to_aspirants')|tojson }},{
+          method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({
+            token:{{ tally_email_token|tojson }},
+            closed_at:document.getElementById('repository-sync').dataset.closedAt,
+            election:report.election,retry
+          })
+        });
+        const result=await response.json();
+        if(!response.ok || !result.ok) throw new Error(result.error || 'Email delivery was interrupted.');
+        if(result.busy) {
+          outstanding=true;
+          item.textContent=report.title+': sending is already in progress.';
+          continue;
+        }
+        outstanding ||= result.remaining>0;
+        item.textContent=report.title+': '+(result.sent+result.already_sent)+' accepted by the mail server, '+
+          result.remaining+' awaiting retry, '+result.missing+' without a valid registered email.';
+      } catch(error) {
+        outstanding=true;
+        item.textContent=report.title+': '+(error.message || 'Email delivery was interrupted.');
+      }
+    }
+    status.textContent=outstanding ? 'Some result emails still need attention.' : 'Delivery check complete for saved reports.';
+  } finally {
+    sendingAspirantResults=false;
+    button.disabled=false;
+    if(checkNewlySavedResults){
+      checkNewlySavedResults=false;
+      sendSavedResultsToAspirants(false);
+    }
+  }
+}
+document.getElementById('aspirant-result-retry').addEventListener('click',()=>sendSavedResultsToAspirants(true));
+
 async function depositAllClosedReports(){
   if(window.repositorySyncRunning) return;
   window.repositorySyncRunning=true;
@@ -347,7 +416,7 @@ async function depositAllClosedReports(){
     progress.textContent='Saving '+(index+1)+' of '+sections.length+': '+title+'…';
     const result=await depositOneClosedReport(section);
     results.push({...result,title});
-    if(result.ok) savedReportSections.set(section.id,result);
+    if(result.ok) savedReportSections.set(section.id,{...result,title});
     // Give navigation/repository requests a chance to be served between PDF jobs.
     // Let the server complete cleanup before asking the same worker to render
     // the next category PDF.
@@ -355,6 +424,7 @@ async function depositAllClosedReports(){
   }
   const failed=results.filter(r=>!r.ok);
   window.repositorySyncRunning=false;
+  sendSavedResultsToAspirants(false);
   if(failed.length){
     progress.textContent=failed.length+' report(s) still need saving.';
     message.textContent='Review the messages below, then retry the failed reports.';
