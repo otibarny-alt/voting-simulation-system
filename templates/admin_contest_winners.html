@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ title }}</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+.winners-actions{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;margin:1rem 0}
+.winners-view table{width:100%;border-collapse:collapse}
+.winners-view td,.winners-view th{padding:.6rem;text-align:left;border-bottom:1px solid #d6dbe1}
+.winners-view th{background:#fff0df}
+.winners-view .table-scroll{overflow-x:auto}
+@media print{.no-print{display:none!important}.winners-view{max-width:none}.table-scroll{overflow:visible!important}tr{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main class="wrap winners-view">
+ <a class="no-print" href="{{ url_for('admin_data_files') }}">Back to Admin Data Files</a>
+ <nav class="report-category-tabs no-print" aria-label="Winner categories">
+ {% for key, tab in tabs.items() %}
+  <a class="report-category-tab{% if key == election %} active{% endif %}" {% if key == election %}aria-current="page"{% endif %}
+     href="{{ url_for('admin_contest_winners',position=key) }}">{{ tab[0] }}</a>
+ {% endfor %}
+ </nav>
+ <h1>{{ title }}</h1>
+ <p>{{ county or 'All areas' }} · {{ date or 'No certified polling date' }} · Training / simulation</p>
+ <p>Contested areas show a winner once all expected streams have certified reports and one aspirant leads. A tied contest requires review.</p>
+ {% if election in ('mna','mca') %}
+ <form method="get" class="winners-actions no-print">
+  <input type="hidden" name="position" value="{{ election }}">
+  <label for="winners-county">County</label>
+  <select id="winners-county" name="county">
+   <option value="">All counties</option>
+   {% for c in counties %}
+   <option value="{{ c.label }}" {% if county in (c.label,c.name) %}selected{% endif %}>{{ c.label }}</option>
+   {% endfor %}
+  </select>
+  <button type="submit">Apply Filter</button>
+ </form>
+ {% endif %}
+ <div class="winners-actions no-print">
+  <button type="button" onclick="window.print()">Print Current View</button>
+  <a class="report-category-tab" href="{{ url_for('admin_contest_winners',position=election,county=county,format='pdf') }}">Download PDF</a>
+ </div>
+ <form class="winners-actions no-print" id="winner-email">
+  <label><input type="checkbox" required> Confirm emailing the {{ winner_count }} winners in this view</label>
+  <button type="submit" {% if not winner_count %}disabled{% endif %}>Email Winners in This View</button>
+  <span id="winner-email-status" role="status" aria-live="polite"></span>
+ </form>
+ <div class="table-scroll">
+  <table>
+   <thead><tr><th>Electoral area</th><th>Winner</th><th>Votes</th><th>Certified streams</th><th>Status</th></tr></thead>
+   <tbody>
+    {% for row in rows %}
+    <tr>{% for value in row %}<td>{{ value or '—' }}</td>{% endfor %}</tr>
+    {% else %}<tr><td colspan="5">No electoral areas match this selection.</td></tr>{% endfor %}
+   </tbody>
+  </table>
+ </div>
+</main>
+<script>
+const form = document.getElementById('winner-email');
+form.addEventListener('submit', async event => {
+ event.preventDefault();
+ const button = form.querySelector('button');
+ const status = document.getElementById('winner-email-status');
+ button.disabled = true;
+ const totals = {sent:0, already:0, missing:0, failed:0};
+ let offset = 0;
+ try {
+  do {
+   status.textContent = totals.sent + ' sent. Checking the next batch…';
+   const response = await fetch({{ url_for('email_contest_winners')|tojson }}, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({token:{{ token|tojson }}, position:{{ election|tojson }},
+                         county:{{ county|tojson }}, digest:{{ digest|tojson }}, offset})
+   });
+   const result = await response.json();
+   if(!response.ok || !result.ok) throw new Error(result.error || 'Delivery was interrupted.');
+   for(const key of Object.keys(totals)) totals[key] += result[key];
+   offset = result.next_offset;
+  } while(offset !== null);
+  status.textContent = totals.sent + ' sent, ' + totals.already + ' already sent, ' +
+    totals.failed + ' failed, ' + totals.missing + ' missing a valid registered email.';
+ } catch(error) {
+  status.textContent = error.message || 'Delivery was interrupted. Try again to resume.';
+ } finally {
+  button.disabled = false;
+ }
+});
+</script>
+</body></html>

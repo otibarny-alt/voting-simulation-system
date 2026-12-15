@@ -5,8 +5,6 @@
 <div class="repository-ribbon">{{party_code}} Polling-Station Closing Report Repository</div>
 <nav class="report-category-tabs" aria-label="Report party">
  <a class="report-category-tab{% if party_code=='ODM' %} active{% endif %}" href="{{url_for('report_repository')}}?party_code=ODM">ODM Reports</a>
- <a class="report-category-tab{% if party_code=='UDA' %} active{% endif %}" href="{{url_for('report_repository')}}?party_code=UDA">UDA Reports</a>
- <a class="report-category-tab{% if party_code=='ALL' %} active{% endif %}" href="{{url_for('report_repository')}}?party_code=ALL">All Parties</a>
 </nav>
 {% if error %}<div class=error>{{error}}</div>{% endif %}
 <div class="repo-total">Total Reports: <strong>{{total_reports}}</strong></div>

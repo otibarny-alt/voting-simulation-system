@@ -19,7 +19,7 @@
 {% if error %}<div class=error>{{error}}</div>{% endif %}
 <form class="repo-filters" method=get>
 {% if history %}<input type=hidden name=view value=history>{% endif %}
-<label>Party<select name=party_code onchange="this.form.submit()"><option value="ODM" {% if filters.party_code=='ODM' %}selected{% endif %}>ODM</option><option value="UDA" {% if filters.party_code=='UDA' %}selected{% endif %}>UDA</option><option value="ALL" {% if filters.party_code=='ALL' %}selected{% endif %}>All Parties</option></select></label>
+<input type="hidden" name="party_code" value="{{ filters.party_code }}">
 <label>County<select name=county onchange="this.form.submit()"><option value="">All Counties</option>{% for v in counties %}<option value="{{v}}" {% if filters.county==v %}selected{% endif %}>{{v|replace('_',' ')|title}}</option>{% endfor %}</select></label>
 <label>Constituency<select name=constituency onchange="this.form.submit()" {% if not filters.county %}disabled{% endif %}><option value="">All Constituencies</option>{% for v in constituencies %}<option value="{{v}}" {% if filters.constituency==v %}selected{% endif %}>{{v|replace('_',' ')|title}}</option>{% endfor %}</select></label>
 <label>Ward<select name=ward onchange="this.form.submit()" {% if not filters.constituency %}disabled{% endif %}><option value="">All Wards</option>{% for v in wards %}<option value="{{v}}" {% if filters.ward==v %}selected{% endif %}>{{v|replace('_',' ')|title}}</option>{% endfor %}</select></label>
