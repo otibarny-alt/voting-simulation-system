@@ -274,7 +274,7 @@ def clear_voter_state():
 
 def reset_session_preserving_terminal():
  """Reset stream/voter state while retaining the authenticated terminal handoff."""
- retained={key:session.get(key) for key in ("voting_agent","terminal_lease_checked_at") if key in session}
+ retained={key:session.get(key) for key in ("voting_agent","terminal_lease_checked_at","_system_usage_sessions") if key in session}
  session.clear()
  session.update(retained)
  session.permanent=True
@@ -11299,5 +11299,35 @@ register_terminal_licensing(app, central_control_db, terminal_assignment_rows, r
  "host":SMTP_HOST,"port":SMTP_PORT,"sender":SMTP_FROM_EMAIL,"username":SMTP_USERNAME,
  "password":SMTP_PASSWORD,"ssl":SMTP_USE_SSL,
 })
+
+from system_usage import install_usage_tracking, usage_summary, IDLE_MINUTES, PUBLIC_SERVICES, SERVICES
+
+def _usage_active_services(response):
+ services=set()
+ if session.get("membership_member_id"): services.add("voters_registration")
+ if session.get("serial_lookup_terminal"): services.add("serial_lookup")
+ if session.get("voting_agent"): services.add("voting")
+ if session.get("repository_admin"): services.add("admin_files")
+ return services
+
+install_usage_tracking(app,("voters_registration","serial_lookup","voting","admin_files"),_usage_active_services)
+
+@app.get("/admin/system-usage")
+def admin_system_usage():
+ if not repository_admin_logged_in():
+  return redirect(url_for("repository_admin_login",next=request.full_path))
+ error=None
+ try:
+  rows=[(label,status,(active,
+        first.astimezone(kenya_now().tzinfo).strftime("%d %b %Y, %H:%M:%S") if first else None,
+        last.astimezone(kenya_now().tzinfo).strftime("%d %b %Y, %H:%M:%S") if last else None,ended))
+        for label,status,(active,first,last,ended) in usage_summary()]
+ except Exception:
+  app.logger.warning("System usage summary unavailable",exc_info=True)
+  error="The usage database is unavailable. Check USAGE_DATABASE_URL and refresh."
+  rows=[(label,"Public access" if key in PUBLIC_SERVICES else "Unavailable",(None,None,None,None))
+        for key,label in SERVICES]
+ return render_template("admin_system_usage.html",rows=rows,error=error,idle_minutes=IDLE_MINUTES),200,{"Cache-Control":"private, no-store"}
+
 
 if __name__=="__main__": app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")))
