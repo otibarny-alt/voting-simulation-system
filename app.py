@@ -10073,18 +10073,23 @@ def winner_area_inventory(depth, county_filter):
    key = tuple(station_key(item["label"]) for item in current)
    if len(current) == depth:
     areas[key] = {"label": " / ".join(item["label"] for item in current),
-                  "candidates": {}, "expected": set(), "reported": set(), "unknown_votes": False}
+                  "candidates": {}, "expected": 0, "reported": set(), "unknown_votes": False}
    for field in ("label", "name"):
     aliases[(key[:-1], station_key(row[field]))] = key[-1]
    if level+1 < depth:
     branch = ("constituencies", "wards")[level]
     visit(current, hierarchy[branch].get(norm_key(row["name"]), []), level+1)
  visit((), hierarchy["counties"], 0)
- for assignment in terminal_assignment_rows():
-  stream = {**assignment, "poll_station":assignment["polling_station"]}
-  key = winner_area_key(stream,aliases,5)
-  if key[:depth] in areas and all(key):
-   areas[key[:depth]]["expected"].add(key)
+ # Use the geography release shipped with the results dashboard.
+ with open(os.path.join(os.path.dirname(__file__),"dashboard_expected_stream_counts.json"),encoding="utf-8") as source:
+  for county,constituency,ward,count in json.load(source):
+   values=(county,constituency,ward)
+   if sum(bool(value) for value in values)!=depth:
+    continue
+   geo=dict(zip(WINNER_GEOGRAPHY,values))
+   area=areas.get(winner_area_key(geo,aliases,depth))
+   if area is not None:
+    area["expected"]=count
  return areas, aliases
 
 
@@ -10103,12 +10108,14 @@ def classify_winner_area(area):
   return "Review ballot and tally", None
  if len(candidates) == 1:
   return "Unopposed", candidates[0]
- if not area["expected"] or not area["expected"].issubset(area["reported"]):
-  return "Awaiting certified returns", None
+ if not area["reported"]:
+  return "Awaiting submitted returns", None
  if not candidates[0]["votes"]:
   return "No votes recorded", None
  if candidates[0]["votes"] == candidates[1]["votes"]:
   return "Tie", None
+ if not area["expected"] or len(area["reported"])<area["expected"]:
+  return "Provisional winner", candidates[0]
  return "Winner", candidates[0]
 
 
@@ -10128,38 +10135,46 @@ def area_winners(election, county, party):
   area = areas.get(winner_area_key(candidate, aliases, depth))
   if area is not None:
    area["candidates"][candidate["candidate_id"]] = {**candidate, "votes":0}
- init_repository_db()
- with repository_db() as conn:
-  latest = conn.execute("""SELECT MAX(session_date) AS session_date
-     FROM simulation_pdf_reports WHERE party_code=%s AND NOT withdrawn""",(party,)).fetchone()
-  session_date = latest["session_date"] if latest else None
-  rows = conn.execute("""SELECT t.county,t.constituency,t.ward,t.poll_station,t.stream,t.candidate_id,t.votes
-     FROM simulation_certified_stream_tallies t
-     JOIN simulation_terminal_locks l USING (session_date,poll_station,stream)
-     WHERE t.session_date=%s AND t.election=%s AND l.closed_at IS NOT NULL
-       AND t.certified_at::timestamptz >= l.closed_at::timestamptz
-       AND EXISTS (SELECT 1 FROM simulation_pdf_reports r
-          WHERE r.party_code=%s AND r.session_date=t.session_date AND r.election=t.election
-            AND r.county=t.county AND r.constituency=t.constituency AND r.ward=t.ward
-            AND r.poll_station=t.poll_station AND r.stream=t.stream
-            AND r.closed_at=l.closed_at AND NOT r.withdrawn)""",
-    (session_date,election,party)).fetchall() if session_date else []
- for row in rows:
-  key = winner_area_key(row, aliases, 5)
+ snapshot = _persistent_dashboard_snapshot(election)
+ if snapshot is None:
+  raise RuntimeError("The central results snapshot is unavailable.")
+ rows, sessions = snapshot
+ streams = {}
+ for raw in rows:
+  row = dict(raw)
+  cid = row.get("candidate_id")
+  if not cid or cid=="__SKIP__":
+   continue
+  key = winner_area_key(row,aliases,5)
+  streams.setdefault(key,[]).append(row)
+ session_date = None
+ for raw in sessions:
+  row = dict(raw)
+  if not row.get("closed_at"):
+   continue
+  key = winner_area_key(row,aliases,5)
   area = areas.get(key[:depth])
-  if area is None or key not in area["expected"]:
+  if area is None or not key[-1] or key in area["reported"]:
+   continue
+  all_votes = streams.get(key,[])
+  votes = [vote for vote in all_votes if party_candidate_id_matches(vote["candidate_id"],party)]
+  if (all_votes and not votes) or (not all_votes and party!="ODM"):
    continue
   area["reported"].add(key)
-  candidate = area["candidates"].get(row["candidate_id"])
-  if candidate is not None:
-   candidate["votes"] += int(row["votes"])
-  elif row["votes"]:
-   area["unknown_votes"] = True
+  date = str(row.get("session_date") or "")
+  if date:
+   session_date = max(session_date or date,date)
+  for vote in votes:
+   candidate = area["candidates"].get(vote["candidate_id"])
+   if candidate is not None:
+    candidate["votes"] += int(vote["n"] or 0)
+   elif vote["n"]:
+    area["unknown_votes"] = True
  results = []
  for key, area in sorted(areas.items()):
   status, winner = classify_winner_area(area)
   results.append(dict(key=key,area=area["label"],status=status,winner=winner,
-                      reported=len(area["reported"]),expected=len(area["expected"])))
+                      reported=len(area["reported"]),expected=area["expected"]))
  return session_date, results
 
 
@@ -10177,7 +10192,7 @@ def winner_selection(values):
 def winner_table_row(row):
  winner = row["winner"]
  return (row["area"], winner["full_name"] if winner else "",
-         str(winner["votes"]) if row["status"] == "Winner" else "",
+         str(winner["votes"]) if row["status"] in ("Winner","Provisional winner") else "",
          f'{row["reported"]} / {row["expected"]}', row["status"])
 
 
@@ -10200,7 +10215,7 @@ def admin_contest_winners():
  if request.args.get("format") == "pdf":
   output = BytesIO()
   styles = getSampleStyleSheet()
-  data = [["Electoral area","Winner","Votes","Certified streams","Status"]]
+  data = [["Electoral area","Winner","Votes","Submitted / total streams","Status"]]
   data += [[Paragraph(escape(value),styles["BodyText"]) for value in winner_table_row(row)] for row in rows]
   table = Table(data,colWidths=[235,190,60,100,150],repeatRows=1)
   table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#ffe8ce")),
@@ -10215,8 +10230,8 @@ def admin_contest_winners():
  return render_template("admin_contest_winners.html", title=title, tabs=WINNER_TABS,
   election=election,county=county,counties=_hierarchy_cache()["counties"],date=date,
   rows=[winner_table_row(row) for row in rows], token=session.setdefault("contest_winners_csrf",secrets.token_urlsafe(32)),
-  winner_count=sum(bool(row["winner"]) for row in rows),
-  digest=winner_selection_digest(party,election,county,date,[row for row in rows if row["winner"]])),200,{"Cache-Control":"private, no-store"}
+  winner_count=sum(row["status"] in ("Winner","Unopposed") for row in rows),
+  digest=winner_selection_digest(party,election,county,date,[row for row in rows if row["status"] in ("Winner","Unopposed")])),200,{"Cache-Control":"private, no-store"}
 
 
 @app.post("/admin/contest-winners/email")
@@ -10233,7 +10248,7 @@ def email_contest_winners():
   return jsonify(ok=False,error="Configure the mail server before emailing winners."),503
  try:
   date,rows = area_winners(election,county,party)
-  winners = [row for row in rows if row["winner"]]
+  winners = [row for row in rows if row["status"] in ("Winner","Unopposed")]
   offset = data.get("offset",0)
   if type(offset) is not int or offset < 0:
    return jsonify(ok=False,error="Invalid delivery position."),400
