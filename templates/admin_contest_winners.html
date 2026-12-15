@@ -25,7 +25,7 @@
  </nav>
  <h1>{{ title }}</h1>
  <p>{{ county or 'All areas' }} · {{ date or 'No certified polling date' }} · Training / simulation</p>
- <p>Contested areas show a winner once all expected streams have certified reports and one aspirant leads. A tied contest requires review.</p>
+ <p>A provisional winner leads on the returns submitted so far. Congratulatory emails are available for final winners and unopposed aspirants.</p>
  {% if election in ('mna','mca') %}
  <form method="get" class="winners-actions no-print">
   <input type="hidden" name="position" value="{{ election }}">
@@ -50,7 +50,7 @@
  </form>
  <div class="table-scroll">
   <table>
-   <thead><tr><th>Electoral area</th><th>Winner</th><th>Votes</th><th>Certified streams</th><th>Status</th></tr></thead>
+   <thead><tr><th>Electoral area</th><th>Winner</th><th>Votes</th><th>Submitted / total streams</th><th>Status</th></tr></thead>
    <tbody>
     {% for row in rows %}
     <tr>{% for value in row %}<td>{{ value or '—' }}</td>{% endfor %}</tr>
