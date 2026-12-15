@@ -174,15 +174,56 @@ if(openBtn){
 {% if row and not row["closed_at"] %}
  <div class="close-control-panel" id="close-stream-control">
   {% if owns_current_stream and can_close_now %}
-   <form method=post action=/stream/close class="close-stream-form"
-         onsubmit="return confirm('Close this voting stream now? Voting will stop. An authenticated administrator can reopen it later if additional eligible voters must participate.');">
+   <style>
+    #close-stream-dialog{box-sizing:border-box;width:min(480px,calc(100% - 32px));padding:24px;border:1px solid #d1d8e0;border-top:5px solid #f58220;border-radius:14px;color:#172434;background:#fff;box-shadow:0 12px 40px #17243433}
+    #close-stream-dialog::backdrop{background:#1724348c}
+    #close-stream-dialog h2{margin:0 0 12px}
+    #close-stream-dialog p{line-height:1.5}
+    #close-stream-dialog .close-dialog-stream{padding:10px 12px;background:#fff4e7;border-radius:8px;overflow-wrap:anywhere}
+    #close-stream-dialog .close-dialog-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:10px;margin-top:20px}
+    #close-stream-dialog button{width:auto;margin:0;padding:10px 14px;border-radius:7px;font-weight:700}
+    #keep-stream-open{background:#fff;color:#172434;border:1px solid #768499}
+    #confirm-stream-close{background:#9b3419;color:#fff;border:1px solid #9b3419}
+   </style>
+   <form method="post" action="/stream/close" class="close-stream-form" id="close-voting-stream-form">
     <input type=hidden name=poll_station value="{{row['poll_station']}}">
     <input type=hidden name=stream value="{{row['stream']}}">
     <label for="close_terminal_password"><b>Voting Terminal Password</b></label>
     <input id="close_terminal_password" name="terminal_password" type="password"
            autocomplete="off" required placeholder="Enter terminal login password">
-    <button class="close-stream-btn">Close Voting Stream</button>
+    <button type="submit" class="close-stream-btn">Close Voting Stream</button>
    </form>
+   <dialog id="close-stream-dialog" aria-labelledby="close-stream-title" aria-describedby="close-stream-description">
+    <h2 id="close-stream-title">Close this voting stream?</h2>
+    <p class="close-dialog-stream"><strong>{{ row["stream"] }}</strong><br>{{ row["poll_station"] }}</p>
+    <p id="close-stream-description">Voting will stop for this stream. Only an authorised administrator can reopen it if more eligible voters need to vote.</p>
+    <div class="close-dialog-actions">
+     <button type="button" id="keep-stream-open" autofocus>Keep Voting Open</button>
+     <button type="button" id="confirm-stream-close">Close Voting Stream</button>
+    </div>
+   </dialog>
+   <script>
+   (() => {
+    const form = document.getElementById('close-voting-stream-form');
+    const dialog = document.getElementById('close-stream-dialog');
+    let confirmed = false;
+    form.addEventListener('submit', event => {
+     if (confirmed) return;
+     event.preventDefault();
+     dialog.showModal();
+    });
+    dialog.querySelector('#keep-stream-open').addEventListener('click', () => dialog.close());
+    dialog.querySelector('#confirm-stream-close').addEventListener('click', () => {
+     dialog.close();
+     confirmed = true;
+     try {
+      form.requestSubmit();
+     } finally {
+      confirmed = false;
+     }
+    });
+   })();
+   </script>
    <div class="close-help active-close-help">
     Official closing time has been reached. The stream remains open until the correct Voting Terminal password is provided. Closing stops voting and opens paper-vote entry. Only an authenticated administrator can reopen this training stream later.
    </div>
