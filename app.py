@@ -888,9 +888,11 @@ def _candidate_catalog_key_lock(cache_key):
  with _CANDIDATE_CATALOG_CACHE_LOCK:
   return _CANDIDATE_CATALOG_KEY_LOCKS.setdefault(cache_key,threading.Lock())
 
-def candidate_portal_catalog(geo, party_code=None):
+def candidate_portal_catalog(geo, party_code=None, *, include_email=False):
  party_code=str(party_code or active_party_brand().get("code") or "ODM").strip().upper()
  cache_key=(party_code,)+tuple(norm_key(geo.get(k,"")) for k in ("county","constituency","ward"))
+ if include_email:
+  cache_key+=("opening-report-email",)
  now=time.monotonic()
  cached=_CANDIDATE_CATALOG_CACHE.get(cache_key)
  if cached and now-cached[0] < CANDIDATE_CATALOG_CACHE_SECONDS:
@@ -950,7 +952,8 @@ def candidate_portal_catalog(geo, party_code=None):
    "photo_url":row.get("photo_url"),
    "county":str(row.get("county","")).strip(),
    "constituency":str(row.get("constituency","")).strip(),
-   "ward":str(row.get("ward","")).strip()
+   "ward":str(row.get("ward","")).strip(),
+   **({"email":str(row.get("email") or "").strip()} if include_email else {})
   })
  for key in catalog:
   catalog[key].sort(key=lambda x:(x["name"].lower(),x["candidate_id"]))
@@ -1363,6 +1366,10 @@ def init_repository_db():
        filename TEXT NOT NULL, pdf_data BYTEA NOT NULL
      )
     """)
+    cur.execute("""CREATE TABLE IF NOT EXISTS simulation_opening_email_deliveries(
+       opening_key TEXT NOT NULL, recipient_hash TEXT NOT NULL, sent BOOLEAN NOT NULL,
+       PRIMARY KEY(opening_key,recipient_hash)
+     )""")
     cur.execute("ALTER TABLE simulation_opening_pdf_reports ADD COLUMN IF NOT EXISTS party_code TEXT NOT NULL DEFAULT 'ODM'")
     cur.execute("UPDATE simulation_opening_pdf_reports SET party_code='ODM' WHERE party_code IS NULL OR party_code NOT IN ('ODM','UDA')")
     cur.execute("DROP INDEX IF EXISTS uq_sim_opening_pdf_full_geo")
@@ -4284,7 +4291,10 @@ def stream_report():
   "opened_at","opening_precast_voters","opening_lat","opening_lon","opening_accuracy","poll_station_code"
  )})
 
- return render_template("stream_report.html",row=row,
+ opening_email_token=None
+ if assigned and signed_terminal_cookie_lock() and row["opened_at"]:
+  opening_email_token=session.setdefault("opening_email_csrf",secrets.token_urlsafe(32))
+ return render_template("stream_report.html",row=row,opening_email_token=opening_email_token,
   open_time=VOTING_OPEN_TIME,
   report_header_image_url=REPORT_HEADER_IMAGE_URL,
   open_ok=time_status(row["opened_at"],VOTING_OPEN_TIME),
@@ -10511,6 +10521,115 @@ def defer_opening_report_deposit(snapshot):
     _OPENING_REPORT_DEPOSITING.discard(key)
  threading.Thread(target=worker,name="opening-report-deposit",daemon=True).start()
  return True
+
+def opening_ballot_recipients(catalog, geo, method):
+ recipients={}
+ missing=0
+ for election,_,_ in ELECTIONS:
+  candidates=_ballot_candidates_for_position(catalog,election,geo) if method=="paper" else catalog.get(election,[])
+  if method=="paper" and len(candidates)<2:
+   continue
+  for candidate in candidates:
+   if candidate.get("candidate_id") in (None,"","__SKIP__"):
+    continue
+   email=candidate.get("email","")
+   if re.fullmatch(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+",email,flags=re.ASCII):
+    recipients.setdefault(email.casefold(),email)
+   else:
+    missing+=1
+ return recipients,missing
+
+
+@app.post("/email-opening-report/aspirants")
+def email_opening_report_to_aspirants():
+ data=request.get_json(silent=True)
+ if not isinstance(data,dict):
+  abort(400)
+ token=session.get("opening_email_csrf","")
+ if not token or not hmac.compare_digest(token.encode(),str(data.get("token") or "").encode()):
+  abort(403)
+ lock=signed_terminal_cookie_lock()
+ if not lock or any(data.get(key)!=lock.get(key) for key in ("poll_station","stream","session_date")):
+  abort(403)
+ row=stream_session(lock["poll_station"],lock["stream"],lock["session_date"])
+ if not row or not row["opened_at"]:
+  return jsonify(ok=False,error="Open this voting stream before emailing its report."),409
+ method=lock.get("voting_method")
+ if method not in STATION_VOTING_METHODS:
+  return jsonify(ok=False,error="The stream’s voting method could not be verified."),409
+ if not SMTP_HOST or not SMTP_FROM_EMAIL or not DATABASE_URL:
+  return jsonify(ok=False,error="Opening report email requires the server’s SMTP and report database settings."),503
+
+ party=active_report_party_code()
+ geo={key:str(row[key] or "") for key in ("county","constituency","ward","poll_station","stream","poll_station_code")}
+ opening_key=hashlib.sha256(json.dumps([
+  party,str(row["session_date"]),str(row["opened_at"]),*geo.values()
+ ]).encode()).hexdigest()
+ advisory_key=int.from_bytes(bytes.fromhex(opening_key)[:8],"big",signed=True)
+ retry=data.get("retry") is True
+ sent=0
+ try:
+  catalog=candidate_portal_catalog(geo,party,include_email=True)
+  recipients,missing=opening_ballot_recipients(catalog,geo,method)
+  init_repository_db()
+  with repository_db() as conn:
+   locked=conn.execute("SELECT pg_try_advisory_lock(%s) AS locked",(advisory_key,)).fetchone()
+   if not locked["locked"]:
+    return jsonify(ok=True,busy=True)
+   statuses={entry["recipient_hash"]:entry["sent"] for entry in conn.execute(
+    "SELECT recipient_hash,sent FROM simulation_opening_email_deliveries WHERE opening_key=%s",(opening_key,)
+   ).fetchall()}
+   pending=[]
+   already_sent=0
+   for address,email in recipients.items():
+    key=hashlib.sha256(address.encode()).hexdigest()
+    if statuses.get(key):
+     already_sent+=1
+    elif retry or key not in statuses:
+     pending.append((key,email))
+   conn.commit()
+   if pending:
+    stored=conn.execute("""SELECT filename,pdf_data FROM simulation_opening_pdf_reports
+     WHERE party_code=%s AND session_date=%s AND county=%s AND constituency=%s AND ward=%s
+       AND poll_station=%s AND stream=%s AND opened_at=%s""",
+     (party,row["session_date"],geo["county"],geo["constituency"],geo["ward"],
+      geo["poll_station"],geo["stream"],row["opened_at"])).fetchone()
+    conn.commit()
+    if stored and stored["pdf_data"]:
+     pdf,filename=bytes(stored["pdf_data"]),stored["filename"]
+    else:
+     pdf=render_opening_report_pdf(reconcile_opening_report_count(row),opening_report_agent_rows(geo,catalog,party))
+     filename="Opening_Report.pdf"
+    location=re.sub(r"[\r\n]+"," "," / ".join(geo[k] for k in ("county","constituency","ward","poll_station","stream")))
+    smtp_cls=smtplib.SMTP_SSL if SMTP_USE_SSL else smtplib.SMTP
+    with smtp_cls(SMTP_HOST,SMTP_PORT,timeout=15) as server:
+     if not SMTP_USE_SSL and SMTP_USE_TLS:
+      server.ehlo();server.starttls();server.ehlo()
+     if SMTP_USERNAME:
+      server.login(SMTP_USERNAME,SMTP_PASSWORD)
+     for key,email in pending:
+      msg=EmailMessage()
+      msg["Subject"]="Voting Stream Opening Report - "+location
+      msg["From"]=f"{SMTP_FROM_NAME} <{SMTP_FROM_EMAIL}>"
+      msg["To"]=email
+      msg.set_content(f"The opening report for {location} is attached. TRAINING / SIMULATION ONLY.")
+      msg.add_attachment(pdf,maintype="application",subtype="pdf",filename=filename)
+      accepted=False
+      try:
+       accepted=not server.send_message(msg)
+      except (smtplib.SMTPRecipientsRefused,smtplib.SMTPDataError):
+       app.logger.warning("Opening report rejected for a ballot recipient")
+      conn.execute("""INSERT INTO simulation_opening_email_deliveries(opening_key,recipient_hash,sent)
+       VALUES(%s,%s,%s) ON CONFLICT(opening_key,recipient_hash) DO UPDATE SET sent=EXCLUDED.sent""",
+       (opening_key,key,accepted))
+      conn.commit()
+      sent+=int(accepted)
+  return jsonify(ok=True,sent=sent,already_sent=already_sent,missing=missing,
+                 remaining=len(recipients)-sent-already_sent)
+ except Exception:
+  app.logger.exception("Opening report delivery failed for stream %s",geo["stream"])
+  return jsonify(ok=False,sent=sent,error="Opening report email could not finish. Use the manual button to retry outstanding deliveries."),503
+
 
 @app.post("/email-opening-report")
 def email_opening_report():
