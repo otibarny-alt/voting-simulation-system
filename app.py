@@ -10054,6 +10054,240 @@ def download_voters_register_pdf():
   return send_file(BytesIO(pdf),mimetype="application/pdf",as_attachment=True,download_name=_safe_register_filename(filters,"pdf"),max_age=0)
  except Exception as exc: return Response(f"Unable to generate voters register: {exc}",status=502,mimetype="text/plain")
 
+WINNER_TABS = {
+ "governor": ("Gubernatorial Winners", 1), "senator": ("Senatorial Winners", 1),
+ "woman_rep": ("Woman Representative Winners", 1), "mna": ("MNA Winners", 2), "mca": ("MCA Winners", 3),
+}
+WINNER_GEOGRAPHY = ("county", "constituency", "ward", "poll_station", "stream")
+
+
+def winner_area_inventory(depth, county_filter):
+ hierarchy = _hierarchy_cache()
+ areas, aliases = {}, {}
+ def visit(path, rows, level):
+  for row in rows:
+   label = row["label"]
+   if level == 0 and county_filter and county_filter not in (station_key(label), station_key(row["name"])):
+    continue
+   current = (*path, row)
+   key = tuple(station_key(item["label"]) for item in current)
+   if len(current) == depth:
+    areas[key] = {"label": " / ".join(item["label"] for item in current),
+                  "candidates": {}, "expected": set(), "reported": set(), "unknown_votes": False}
+   for field in ("label", "name"):
+    aliases[(key[:-1], station_key(row[field]))] = key[-1]
+   if level+1 < depth:
+    branch = ("constituencies", "wards")[level]
+    visit(current, hierarchy[branch].get(norm_key(row["name"]), []), level+1)
+ visit((), hierarchy["counties"], 0)
+ for assignment in terminal_assignment_rows():
+  stream = {**assignment, "poll_station":assignment["polling_station"]}
+  key = winner_area_key(stream,aliases,5)
+  if key[:depth] in areas and all(key):
+   areas[key[:depth]]["expected"].add(key)
+ return areas, aliases
+
+
+def winner_area_key(row, aliases, depth):
+ key = ()
+ for field in WINNER_GEOGRAPHY[:depth]:
+  key += (aliases.get((key, station_key(row.get(field))), station_key(row.get(field))),)
+ return key
+
+
+def classify_winner_area(area):
+ candidates = sorted(area["candidates"].values(), key=lambda c: (-c["votes"], c["full_name"].casefold()))
+ if not candidates:
+  return "No Candidate", None
+ if area["unknown_votes"]:
+  return "Review ballot and tally", None
+ if len(candidates) == 1:
+  return "Unopposed", candidates[0]
+ if not area["expected"] or not area["expected"].issubset(area["reported"]):
+  return "Awaiting certified returns", None
+ if not candidates[0]["votes"]:
+  return "No votes recorded", None
+ if candidates[0]["votes"] == candidates[1]["votes"]:
+  return "Tie", None
+ return "Winner", candidates[0]
+
+
+def area_winners(election, county, party):
+ if not CANDIDATE_PORTAL_BASE_URL or not CANDIDATE_ELIGIBILITY_TOKEN or not DATABASE_URL:
+  raise RuntimeError("Set up the candidate portal connection and central results database first.")
+ depth = WINNER_TABS[election][1]
+ areas, aliases = winner_area_inventory(depth, station_key(county))
+ response = requests.get(f"{CANDIDATE_PORTAL_BASE_URL}/api/internal/winner-candidates",
+  params={"party_code":party,"position":election},
+  headers={"Authorization":"Bearer "+CANDIDATE_ELIGIBILITY_TOKEN}, timeout=(4,15))
+ response.raise_for_status()
+ payload = response.json()
+ if payload.get("party_code") != party or payload.get("position") != election:
+  raise RuntimeError("Candidate registration returned another contest.")
+ for candidate in payload["results"]:
+  area = areas.get(winner_area_key(candidate, aliases, depth))
+  if area is not None:
+   area["candidates"][candidate["candidate_id"]] = {**candidate, "votes":0}
+ init_repository_db()
+ with repository_db() as conn:
+  latest = conn.execute("""SELECT MAX(session_date) AS session_date
+     FROM simulation_pdf_reports WHERE party_code=%s AND NOT withdrawn""",(party,)).fetchone()
+  session_date = latest["session_date"] if latest else None
+  rows = conn.execute("""SELECT t.county,t.constituency,t.ward,t.poll_station,t.stream,t.candidate_id,t.votes
+     FROM simulation_certified_stream_tallies t
+     JOIN simulation_terminal_locks l USING (session_date,poll_station,stream)
+     WHERE t.session_date=%s AND t.election=%s AND l.closed_at IS NOT NULL
+       AND t.certified_at::timestamptz >= l.closed_at::timestamptz
+       AND EXISTS (SELECT 1 FROM simulation_pdf_reports r
+          WHERE r.party_code=%s AND r.session_date=t.session_date AND r.election=t.election
+            AND r.county=t.county AND r.constituency=t.constituency AND r.ward=t.ward
+            AND r.poll_station=t.poll_station AND r.stream=t.stream
+            AND r.closed_at=l.closed_at AND NOT r.withdrawn)""",
+    (session_date,election,party)).fetchall() if session_date else []
+ for row in rows:
+  key = winner_area_key(row, aliases, 5)
+  area = areas.get(key[:depth])
+  if area is None or key not in area["expected"]:
+   continue
+  area["reported"].add(key)
+  candidate = area["candidates"].get(row["candidate_id"])
+  if candidate is not None:
+   candidate["votes"] += int(row["votes"])
+  elif row["votes"]:
+   area["unknown_votes"] = True
+ results = []
+ for key, area in sorted(areas.items()):
+  status, winner = classify_winner_area(area)
+  results.append(dict(key=key,area=area["label"],status=status,winner=winner,
+                      reported=len(area["reported"]),expected=len(area["expected"])))
+ return session_date, results
+
+
+def winner_selection(values):
+ election = values.get("position", "governor")
+ if election not in WINNER_TABS:
+  abort(400)
+ county = str(values.get("county") or "").strip() if election in ("mna","mca") else ""
+ if county and not any(station_key(county) in (station_key(c["name"]),station_key(c["label"]))
+                       for c in _hierarchy_cache()["counties"]):
+  abort(400)
+ return election, county
+
+
+def winner_table_row(row):
+ winner = row["winner"]
+ return (row["area"], winner["full_name"] if winner else "",
+         str(winner["votes"]) if row["status"] == "Winner" else "",
+         f'{row["reported"]} / {row["expected"]}', row["status"])
+
+
+def winner_selection_digest(party,election,county,date,winners):
+ return hashlib.sha256(json.dumps([party,election,county,date,winners],sort_keys=True).encode()).hexdigest()
+
+
+@app.get("/admin/contest-winners")
+def admin_contest_winners():
+ if not repository_admin_logged_in():
+  return redirect(url_for("repository_admin_login",next=request.full_path))
+ election,county = winner_selection(request.args)
+ party = active_report_party_code()
+ try:
+  date, rows = area_winners(election,county,party)
+ except Exception:
+  app.logger.exception("Contest winners unavailable")
+  return Response("The winners report is temporarily unavailable. Check the candidate portal and central results connection, then retry.",status=503)
+ title = f"{party} {WINNER_TABS[election][0]}"
+ if request.args.get("format") == "pdf":
+  output = BytesIO()
+  styles = getSampleStyleSheet()
+  data = [["Electoral area","Winner","Votes","Certified streams","Status"]]
+  data += [[Paragraph(escape(value),styles["BodyText"]) for value in winner_table_row(row)] for row in rows]
+  table = Table(data,colWidths=[235,190,60,100,150],repeatRows=1)
+  table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#ffe8ce")),
+    ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f3f5f8")]),
+    ("VALIGN",(0,0),(-1,-1),"TOP")]))
+  SimpleDocTemplate(output,pagesize=landscape(A4),leftMargin=35,rightMargin=35,title=title).build([
+   Paragraph(escape(title),styles["Title"]),
+   Paragraph(escape(f"{county or 'All areas'} · {date or 'No certified polling date'}"),styles["BodyText"]),
+   Spacer(1,10),table])
+  return send_file(BytesIO(output.getvalue()),mimetype="application/pdf",as_attachment=True,
+                   download_name=f"{party}_{election}_winners.pdf",max_age=0)
+ return render_template("admin_contest_winners.html", title=title, tabs=WINNER_TABS,
+  election=election,county=county,counties=_hierarchy_cache()["counties"],date=date,
+  rows=[winner_table_row(row) for row in rows], token=session.setdefault("contest_winners_csrf",secrets.token_urlsafe(32)),
+  winner_count=sum(bool(row["winner"]) for row in rows),
+  digest=winner_selection_digest(party,election,county,date,[row for row in rows if row["winner"]])),200,{"Cache-Control":"private, no-store"}
+
+
+@app.post("/admin/contest-winners/email")
+def email_contest_winners():
+ if not repository_admin_logged_in():
+  abort(403)
+ data = request.get_json(silent=True)
+ token = session.get("contest_winners_csrf","")
+ if not isinstance(data,dict) or not token or not hmac.compare_digest(token.encode(),str(data.get("token") or "").encode()):
+  abort(403)
+ election,county = winner_selection(data)
+ party = active_report_party_code()
+ if not SMTP_HOST or not SMTP_FROM_EMAIL:
+  return jsonify(ok=False,error="Configure the mail server before emailing winners."),503
+ try:
+  date,rows = area_winners(election,county,party)
+  winners = [row for row in rows if row["winner"]]
+  offset = data.get("offset",0)
+  if type(offset) is not int or offset < 0:
+   return jsonify(ok=False,error="Invalid delivery position."),400
+  # Bind each batch to the reviewed results so a mid-send update requires review again.
+  digest = winner_selection_digest(party,election,county,date,winners)
+  if data.get("digest") != digest:
+   return jsonify(ok=False,error="The winners list changed. Refresh and review it before sending again."),409
+  sent = missing = already = failed = 0
+  with repository_db() as conn:
+   smtp_class = smtplib.SMTP_SSL if SMTP_USE_SSL else smtplib.SMTP
+   with smtp_class(SMTP_HOST,SMTP_PORT,timeout=12) as mail:
+    if SMTP_USE_TLS and not SMTP_USE_SSL:
+     mail.starttls()
+    if SMTP_USERNAME:
+     mail.login(SMTP_USERNAME,SMTP_PASSWORD)
+    for row in winners[offset:offset+10]:
+     winner = row["winner"]
+     email = str(winner.get("email") or "").strip()
+     if not re.fullmatch(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+",email,flags=re.ASCII):
+      missing += 1
+      continue
+     key = hashlib.sha256(json.dumps([party,election,date,row["key"],winner["candidate_id"],row["status"],winner["votes"]]).encode()).hexdigest()
+     address = hashlib.sha256(email.casefold().encode()).hexdigest()
+     conn.execute("SELECT pg_advisory_xact_lock(%s)",(int.from_bytes(bytes.fromhex(key)[:8],"big",signed=True),))
+     previous = conn.execute("""SELECT sent FROM simulation_opening_email_deliveries
+       WHERE opening_key=%s AND recipient_hash=%s""",("winner:"+key,address)).fetchone()
+     if previous and previous["sent"]:
+      already += 1
+      conn.commit()
+      continue
+     msg = EmailMessage()
+     msg["From"] = f"{SMTP_FROM_NAME} <{SMTP_FROM_EMAIL}>"
+     msg["To"] = email
+     msg["Subject"] = f"Congratulations on your {party} nomination result"
+     reason = "were listed as unopposed" if row["status"] == "Unopposed" else "placed first in the certified tally"
+     msg.set_content(f"Dear {winner['full_name']},\n\nCongratulations. You {reason} for {WINNER_TABS[election][0].removesuffix(' Winners')} in {row['area']}.\n\nTraining and simulation only.")
+     try:
+      accepted = not mail.send_message(msg)
+     except (smtplib.SMTPRecipientsRefused,smtplib.SMTPDataError):
+      accepted = False
+     if accepted:
+      conn.execute("""INSERT INTO simulation_opening_email_deliveries(opening_key,recipient_hash,sent)
+       VALUES(%s,%s,TRUE) ON CONFLICT(opening_key,recipient_hash) DO UPDATE SET sent=TRUE""",("winner:"+key,address))
+      sent += 1
+     else:
+      failed += 1
+     conn.commit()
+  return jsonify(ok=True,sent=sent,already=already,missing=missing,failed=failed,
+                 next_offset=offset+10 if offset+10<len(winners) else None,digest=digest)
+ except Exception:
+  app.logger.exception("Winner email delivery interrupted")
+  return jsonify(ok=False,error="Winner email delivery was interrupted. Retry to send any outstanding messages."),503
+
+
 @app.get("/admin/winners-runners-up")
 def admin_winners_runners_up():
  if not repository_admin_logged_in(): return redirect(url_for("repository_admin_login",next=request.full_path))
