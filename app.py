@@ -1370,6 +1370,11 @@ def init_repository_db():
        opening_key TEXT NOT NULL, recipient_hash TEXT NOT NULL, sent BOOLEAN NOT NULL,
        PRIMARY KEY(opening_key,recipient_hash)
      )""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS simulation_tally_email_deliveries(
+       report_id BIGINT NOT NULL REFERENCES simulation_pdf_reports(id) ON DELETE CASCADE,
+       recipient_hash TEXT NOT NULL, sent BOOLEAN NOT NULL,
+       PRIMARY KEY(report_id,recipient_hash)
+     )""")
     cur.execute("ALTER TABLE simulation_opening_pdf_reports ADD COLUMN IF NOT EXISTS party_code TEXT NOT NULL DEFAULT 'ODM'")
     cur.execute("UPDATE simulation_opening_pdf_reports SET party_code='ODM' WHERE party_code IS NULL OR party_code NOT IN ('ODM','UDA')")
     cur.execute("DROP INDEX IF EXISTS uq_sim_opening_pdf_full_geo")
@@ -6249,7 +6254,8 @@ def tallies():
    "streams":stream_summary,"stations":station_summary})
 
  populate_report_agents(dict(report_ref,poll_station_code=report_station_code),(candidate for section in tally_sections for candidate in section["candidates"]))
- return render_template("tallies.html",sections=tally_sections,report_closed_at=row["closed_at"]),200,{"Cache-Control":"private, no-store"}
+ return render_template("tallies.html",sections=tally_sections,report_closed_at=row["closed_at"],
+                        tally_email_token=session.setdefault("tally_email_csrf",secrets.token_urlsafe(32))),200,{"Cache-Control":"private, no-store"}
 
 
 def _pdf_plain_html(value):
@@ -10700,6 +10706,93 @@ def email_opening_report():
   app.logger.exception("Opening report email failed")
   return jsonify({"ok":False,"error":f"Email could not be sent ({exc.__class__.__name__}). Check the SMTP settings and Render logs."}),502
  return jsonify({"ok":True,"message":f"Opening report PDF emailed to {recipient}."})
+
+@app.post("/email-tally/aspirants")
+def email_tally_to_aspirants():
+ data=request.get_json(silent=True)
+ if not isinstance(data,dict):
+  abort(400)
+ token=session.get("tally_email_csrf","")
+ if not token or not hmac.compare_digest(token.encode(),str(data.get("token") or "").encode()):
+  abort(403)
+ available,ref,row=tallies_available()
+ if not available or data.get("closed_at")!=row["closed_at"]:
+  return jsonify(ok=False,error="Refresh the tally page for the current stream closing."),409
+ election=data.get("election")
+ allowed={key:title for key,title,_ in ELECTIONS}
+ if not isinstance(election,str) or election not in allowed:
+  abort(400)
+ if not SMTP_HOST or not SMTP_FROM_EMAIL or not DATABASE_URL:
+  return jsonify(ok=False,error="Result emails need the server’s mail and report database settings."),503
+
+ party=active_report_party_code()
+ sent=0
+ try:
+  method,ready=closed_report_readiness(ref)
+  if not ready or method not in STATION_VOTING_METHODS:
+   return jsonify(ok=False,error="The stream tally is not ready to send."),409
+  catalogue=candidate_portal_catalog(ref,party,include_email=True)
+  recipients,missing=opening_ballot_recipients({election:catalogue.get(election,[])},ref,method)
+  init_repository_db()
+  with repository_db() as conn:
+   report=conn.execute("""SELECT id,filename,pdf_data FROM simulation_pdf_reports
+    WHERE party_code=%s AND session_date=%s AND election=%s AND county=%s AND constituency=%s
+       AND ward=%s AND poll_station=%s AND stream=%s AND closed_at=%s AND format_version=%s AND NOT withdrawn""",
+    (party,ref["session_date"],election,ref["county"],ref["constituency"],ref["ward"],
+     ref["poll_station"],ref["stream"],row["closed_at"],TALLY_REPORT_FORMAT_VERSION)).fetchone()
+   if not report or not report["pdf_data"]:
+    return jsonify(ok=False,error="Save the category report before emailing it."),409
+   report_id=report["id"]
+   # Use a separate advisory-lock namespace from opening report delivery.
+   advisory_key=int.from_bytes(hashlib.sha256(f"tally-email:{report_id}".encode()).digest()[:8],"big",signed=True)
+   if not conn.execute("SELECT pg_try_advisory_lock(%s) AS locked",(advisory_key,)).fetchone()["locked"]:
+    return jsonify(ok=True,busy=True)
+   statuses={r["recipient_hash"]:r["sent"] for r in conn.execute(
+    "SELECT recipient_hash,sent FROM simulation_tally_email_deliveries WHERE report_id=%s",(report_id,)
+   ).fetchall()}
+   conn.commit()
+   pending=[]
+   already_sent=0
+   for address,email in recipients.items():
+    key=hashlib.sha256(address.encode()).hexdigest()
+    if statuses.get(key):
+     already_sent+=1
+    elif data.get("retry") is True or key not in statuses:
+     pending.append((key,email))
+   if pending:
+    location=re.sub(r"[\r\n]+"," "," / ".join(str(ref[k]) for k in ("county","constituency","ward","poll_station","stream")))
+    smtp_cls=smtplib.SMTP_SSL if SMTP_USE_SSL else smtplib.SMTP
+    with smtp_cls(SMTP_HOST,SMTP_PORT,timeout=15) as server:
+     if not SMTP_USE_SSL and SMTP_USE_TLS:
+      server.ehlo();server.starttls();server.ehlo()
+     if SMTP_USERNAME:
+      server.login(SMTP_USERNAME,SMTP_PASSWORD)
+     for key,email in pending:
+      latest=global_lock_row(ref["session_date"],ref["poll_station"],ref["stream"])
+      if not latest or latest.get("closed_at")!=row["closed_at"]:
+       return jsonify(ok=False,sent=sent,error="The stream closing changed. Refresh before sending any more results."),409
+      msg=EmailMessage()
+      msg["Subject"]=f"{allowed[election]} Tally Report - {location}"
+      msg["From"]=f"{SMTP_FROM_NAME} <{SMTP_FROM_EMAIL}>"
+      msg["To"]=email
+      msg.set_content(f"The {allowed[election]} tally report for {location} is attached. TRAINING / SIMULATION ONLY.")
+      msg.add_attachment(bytes(report["pdf_data"]),maintype="application",subtype="pdf",filename=report["filename"])
+      accepted=False
+      try:
+       accepted=not server.send_message(msg)
+      except (smtplib.SMTPRecipientsRefused,smtplib.SMTPDataError):
+       app.logger.warning("Tally report rejected for a ballot recipient in %s",election)
+      conn.execute("""INSERT INTO simulation_tally_email_deliveries(report_id,recipient_hash,sent)
+       VALUES(%s,%s,%s) ON CONFLICT(report_id,recipient_hash) DO UPDATE SET sent=EXCLUDED.sent""",
+       (report_id,key,accepted))
+      conn.commit()
+      sent+=int(accepted)
+  return jsonify(ok=True,sent=sent,already_sent=already_sent,missing=missing,
+                 remaining=len(recipients)-sent-already_sent)
+ except Exception:
+  app.logger.exception("Aspirant tally email failed for category %s",election)
+  return jsonify(ok=False,sent=sent,error="Email delivery was interrupted. Retry outstanding emails from this page."),503
+
 
 @app.post("/email-tally")
 def email_tally():
