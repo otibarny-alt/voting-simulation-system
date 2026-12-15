@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>System Usage</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+.usage-table{width:100%;border-collapse:collapse}
+.usage-table td,.usage-table th{padding:10px;text-align:left;border-bottom:1px solid #d4dbe3}
+.usage-table thead{background:#fff0df}
+.usage-scroll{overflow-x:auto}
+.usage-table small{display:block;color:#526174}
+</style>
+</head>
+<body><main class="wrap card">
+<a href="{{ url_for('admin_data_files') }}">Back to Admin Data Files</a>
+<h1>System Usage</h1>
+<p>Active sessions have activity within the last {{ idle_minutes }} minutes. Logged-out totals include sign-outs and inactive sessions. Login history starts when tracking is connected. All times are East Africa Time.</p>
+<form method="get"><button type="submit">Refresh Usage</button></form>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<div class="usage-scroll">
+<table class="usage-table">
+<thead><tr><th scope="col">Terminal</th><th scope="col">Number Logged In</th><th scope="col">First Login Date and Time</th><th scope="col">Last Login Date and Time</th><th scope="col">Number Logged Out</th></tr></thead>
+<tbody>
+{% for label,status,values in rows %}
+<tr><th scope="row">{{ label }}{% if status != 'Connected' %}<small>{{ status }}</small>{% endif %}</th>
+{% for value in values %}<td>{{ value if value is not none else '—' }}</td>{% endfor %}</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+</main></body></html>
