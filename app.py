@@ -635,12 +635,21 @@ def apply_party_branding_to_html(response):
   }})();</script>
   <script id="render-fallback-worker">if("serviceWorker" in navigator){{window.addEventListener("load",()=>navigator.serviceWorker.register("/service-worker-v23-213.js",{{scope:"/"}}).catch(()=>{{}}));}}</script>'''
   html=html.replace("</head>",addon+"</head>")
-  if request.endpoint not in {"membership_portal","membership_application"} and 'id="global-main-dashboard-link"' not in html:
+  terminal_screens={
+   "agent_access","terminal_login","terminal_logout","terminal_reset","stream_control",
+   "open_stream","close_stream","paper_tally","stream_report","home","next_voter",
+   "start","confirm_member","cancel_member","ballot","review","cast","tallies",
+  }
+  if request.endpoint not in {"membership_portal","membership_application","id_serial_lookup"} and 'id="global-main-dashboard-link"' not in html:
+   main_link=""
+   if request.endpoint not in terminal_screens:
+    main_link=f'<a id="global-main-dashboard-link" href="{url_for("main_navigation_dashboard")}" aria-label="Back to Main Navigation" title="Return to Main Navigation Dashboard">← Back to Main Navigation</a>'
    licence_link=""
    if app.jinja_env.globals["terminal_licences_enabled"]() and not request.path.startswith("/stream-licences"):
     licence_link=f'<a id="global-terminal-licence-link" href="{url_for("terminal_licensing.purchase")}">Terminals License</a>'
-   dashboard_link=f'''<nav id="global-main-dashboard-nav" aria-label="Main navigation"><a id="global-main-dashboard-link" href="{url_for('main_navigation_dashboard')}" aria-label="Back to Main Navigation" title="Return to Main Navigation Dashboard">← Back to Main Navigation</a>{licence_link}</nav>'''
-   html=re.sub(r"(?i)(<body(?:\s[^>]*)?>)",lambda match:match.group(1)+dashboard_link,html,count=1)
+   if main_link or licence_link:
+    dashboard_link=f'<nav id="global-main-dashboard-nav" aria-label="Main navigation">{main_link}{licence_link}</nav>'
+    html=re.sub(r"(?i)(<body(?:\s[^>]*)?>)",lambda match:match.group(1)+dashboard_link,html,count=1)
   response.set_data(html)
   response.headers["Content-Length"]=str(len(response.get_data()))
  except Exception:
