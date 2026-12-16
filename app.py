@@ -2979,9 +2979,20 @@ def attachment_url(row,kind):
 
 def previous_vote(voter_id):
  c=con()
- row=c.execute("SELECT poll_station, stream FROM demo_votes WHERE voter_session=? LIMIT 1",(voter_id,)).fetchone()
- c.close()
- return row
+ try:
+  row=c.execute("SELECT poll_station, stream FROM demo_votes WHERE voter_session=? LIMIT 1",(voter_id,)).fetchone()
+ finally:
+  c.close()
+ if row or not DATABASE_URL:
+  return row
+ try:
+  status=serial_lookup_voted_status(clean_national_id(voter_id))
+ except Exception:
+  app.logger.warning("Previous vote status could not be checked before ballot entry",exc_info=True)
+  return None
+ if status:
+  return {"poll_station":status.get("voted_at_station"),"stream":""}
+ return None
 
 
 def today_iso(): return kenya_now().date().isoformat()
@@ -4707,6 +4718,7 @@ def cast():
  for cache in (_GOV_DASHBOARD_CACHE,_SEN_DASHBOARD_CACHE,_PRES_DASHBOARD_CACHE,
                _WOMAN_REP_DASHBOARD_CACHE,_MNA_DASHBOARD_CACHE,_MCA_DASHBOARD_CACHE):
   cache["payload"]=None
+ _REGISTER_SUMMARY_CACHE.clear()
  session["completed"]=True
  return redirect(url_for("complete"))
 
@@ -7397,8 +7409,9 @@ def _all_voted_national_ids():
    with conn.cursor() as cur:
     cur.execute("""SELECT DISTINCT national_id FROM voter_status
                    WHERE election_id=%s AND voted_at IS NOT NULL""",(ELECTION_ID,))
-    return {clean_national_id(row.get("national_id")) for row in cur.fetchall()
-            if clean_national_id(row.get("national_id"))}
+    voted={clean_national_id(row.get("national_id")) for row in cur.fetchall()
+           if clean_national_id(row.get("national_id"))}
+    return voted | confirmed_legacy_voter_status(cur).keys()
  except Exception:
   app.logger.warning("Central voted-ID query failed; using local votes",exc_info=True)
   c=con()
@@ -8031,6 +8044,40 @@ def download_emergency_ballots_pdf():
   return Response("Emergency ballots could not be generated: "+str(exc),status=502,mimetype="text/plain")
 
 
+def confirmed_legacy_voter_status(cur, national_ids=None):
+ """Read legacy participation only when every retained event exists centrally."""
+ if national_ids is not None and not national_ids:
+  return {}
+ local=con()
+ try:
+  where=""
+  params=[]
+  if national_ids is not None:
+   where=" WHERE voter_session IN ("+",".join("?" for _ in national_ids)+")"
+   params=list(national_ids)
+  rows=local.execute("""SELECT voter_session,poll_station,dashboard_event_id
+                       FROM demo_votes"""+where,params).fetchall()
+ finally:
+  local.close()
+ ballots={}
+ for row in rows:
+  voter=clean_national_id(row["voter_session"])
+  if voter:
+   ballots.setdefault(voter,[]).append(row)
+ event_ids=list({row["dashboard_event_id"] for row in rows if row["dashboard_event_id"]})
+ if not event_ids:
+  return {}
+ cur.execute("""SELECT event_id FROM simulation_dashboard_vote_events
+                WHERE event_id=ANY(%s)""",(event_ids,))
+ recorded={row["event_id"] for row in cur.fetchall()}
+ return {
+  voter:{"status":"Voted","voted_at":None,"voted_at_station":str(ballot[0]["poll_station"] or ""),
+         "voting_method":"Electronic"}
+  for voter,ballot in ballots.items()
+  if all(row["dashboard_event_id"] in recorded for row in ballot)
+ }
+
+
 def voter_participation_status(national_ids, *, require_central=False):
  """Bulk-read participation status without exposing ballot selections."""
  ids=[];seen=set()
@@ -8052,6 +8099,7 @@ def voter_participation_status(national_ids, *, require_central=False):
      statuses[national_id]={"status":"Voted","voted_at":row.get("voted_at"),
                             "voted_at_station":str(row.get("voted_at_station") or ""),
                             "voting_method":("Paper" if str(row.get("verified_by") or "").upper()=="PAPER_BALLOT" else "Electronic")}
+    statuses.update(confirmed_legacy_voter_status(cur,[item for item in ids if item not in statuses]))
   return statuses
  except Exception:
   if require_central:raise

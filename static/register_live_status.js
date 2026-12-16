@@ -117,6 +117,11 @@
       refreshFullSummary();
     }
   });
+  window.addEventListener("online", () => {
+    failures = 0;
+    refreshRows();
+    refreshFullSummary();
+  });
   if (ids.length) refreshRows();
   else note.hidden = true;
   if (summaryNote) {

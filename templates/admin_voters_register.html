@@ -65,5 +65,5 @@
  ward.addEventListener('change',async()=>{reset(station,'All polling stations');try{await fill(station,'stations',key(ward),'All polling stations');}catch(error){alert(error.message);}});
 })();
 </script>
-<script src="{{ url_for('static',filename='register_live_status.js') }}" defer></script>
+<script src="{{ url_for('static',filename='register_live_status.js', v='participation-2') }}" defer></script>
 </body></html>
