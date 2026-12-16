@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>Voting Terminal</title>
+ <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='terminal-ribbon-2') }}">
+ <script src="{{ url_for('static', filename='terminal_lease.js') }}" defer></script>
+</head>
+<body class="voting-terminal-screen"><header><b>Training E-Ballot Prototype</b></header>
+<div class=demo>TRAINING / SIMULATION ONLY — not official voting.</div>
+
+<div class=wrap>
+ <div class=card>
+  <div class="odm-verification-ribbon voting-terminal-ribbon">
+   {% if party_brand is not defined or party_brand.code == 'ODM' %}
+   <img class="voting-terminal-ribbon-logo voting-terminal-ribbon-odm" src="{{ url_for('static', filename='voting_terminal_odm_logo.webp') }}" alt="Orange Democratic Movement" width="750" height="750">
+   {% endif %}
+   <span>Voting Terminal</span>
+   {% if party_brand is not defined or party_brand.code == 'ODM' %}
+   <img class="voting-terminal-ribbon-logo voting-terminal-ribbon-necc" src="{{ url_for('static', filename='voting_terminal_necc_logo.png') }}" alt="National Elections Coordinating Committee" width="157" height="82">
+   {% endif %}
+  </div>
+
+  {% if terminal_lock and stream_row and stream_row["closed_at"] %}
+   <div class="locked-station-panel closed-stream-home-panel">
+    <div class="locked-station-name">Voting stream formally closed:
+     <span class="assigned-stream-name">{{ terminal_lock.stream|replace('_',' ')|upper }}</span>
+    </div>
+    <div class="locked-station-hierarchy">
+     {{ terminal_lock.county|replace('_',' ')|upper }}
+     › {{ terminal_lock.constituency|replace('_',' ')|upper }}
+     › {{ terminal_lock.ward|replace('_',' ')|upper }}
+    </div>
+    <div class="voting-close-access"><a href="/tallies">View and Generate Closed-Stream Tallies</a></div>
+   </div>
+  {% elif stream_ready and terminal_lock %}
+   <form method=post action=/start id=voter_form>
+    <div id=voter_panel>
+     <h3 class="next-voter-title">Next voter</h3>
+     <input name=serial_no id=serial_no class=voter-id-input placeholder='Enter membership serial number or National ID' required autocomplete=off autofocus>
+     <div class="approval-check-action-row"><button id="start_btn" class="approval-check-btn" type="submit">Verify the Voter</button></div>
+     {% if error %}<div class="vote-error approval-result-error" role="alert">{{error}}</div>{% endif %}
+    </div>
+   </form>
+
+   <div class="locked-station-panel">
+    <div class="locked-station-name">This computer is assigned to:
+<span class="assigned-stream-name">{{ terminal_lock.stream|replace('_',' ')|upper }}</span></div>
+    <div class="locked-station-hierarchy">
+     {{ terminal_lock.county|replace('_',' ')|upper }}
+     › {{ terminal_lock.constituency|replace('_',' ')|upper }}
+     › {{ terminal_lock.ward|replace('_',' ')|upper }}
+    </div>
+    <div class="stream-lock-status">Voting stream locked — pre-opening completed</div>
+    <div class="voting-close-access">
+     <a href="/stream-control#close-stream-control">Close Voting Stream &amp; Generate Tallies</a>
+    </div>
+   </div>
+
+  {% else %}
+   <div class="open-stream-action-row">
+    <a class="open-stream-action-btn" href="/stream-control">Open Voting Stream &amp; Print Opening Report</a>
+   </div>
+   <div class="unassigned-station-panel">
+    <div class="unassigned-title">This computer is not yet assigned to any polling station.</div>
+    <div class="unassigned-help">
+     {% if reset_required %}
+     A previous terminal assignment exists. Reset the terminal first, then select and open the new voting stream and generate the pre-opening report.
+     {% else %}
+     Open and assign a voting stream first. Serial-number entry will remain disabled until the voting stream has been locked and the pre-opening report has been generated.
+     {% endif %}
+    </div>
+   </div>
+
+   <div class="blocked-voter-panel">
+    <h3 class="next-voter-title">Next voter</h3>
+    <input class="voter-id-input" placeholder="Enter membership serial number or National ID" disabled aria-disabled="true">
+    <div class=actions><span></span><button type=button disabled aria-disabled="true">Verify voter photos</button></div>
+    <div class="voter-entry-blocked">
+     Voter verification is unavailable until the pre-opening process is complete.
+    </div>
+    {% if error %}<div class="vote-error approval-result-error" role="alert">{{error}}</div>{% endif %}
+   </div>
+  {% endif %}
+ </div>
+</div>
+<script>
+document.getElementById('voter_form')?.addEventListener('submit',function(){
+ const button=document.getElementById('start_btn');
+ button.classList.add('is-selected');
+ button.textContent='Checking Approval…';
+ button.disabled=true;
+});
+</script>
+</body>
+
+</html>

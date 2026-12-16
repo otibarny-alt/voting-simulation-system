@@ -196,6 +196,7 @@ VOTER_VERIFICATION_BASE_URL = os.getenv("VOTER_VERIFICATION_BASE_URL", "https://
 AGENT_SSO_SECRET = os.getenv("AGENT_SSO_SECRET", "").strip()
 AGENT_SSO_MAX_AGE_SECONDS = int(os.getenv("AGENT_SSO_MAX_AGE_SECONDS", "300") or 300)
 AGENT_SESSION_HOURS = int(os.getenv("AGENT_SESSION_HOURS", "12") or 12)
+VOTING_RECOVERY_SECONDS = max(AGENT_SESSION_HOURS * 3600, 30 * 86400)
 VOTING_TERMINAL_ACCESS_COOKIE="odm_voting_terminal_access"
 
 # V23.157: one shared party-branding choice for every page and connected service.
@@ -225,7 +226,7 @@ def voting_terminal_access_serializer():
 def set_voting_terminal_access_cookie(response,data):
  response.set_cookie(
   VOTING_TERMINAL_ACCESS_COOKIE,voting_terminal_access_serializer().dumps(dict(data or {})),
-  max_age=AGENT_SESSION_HOURS*3600,httponly=True,secure=request.is_secure,samesite="Lax",path="/"
+  max_age=VOTING_RECOVERY_SECONDS,httponly=True,secure=request.is_secure,samesite="Lax",path="/"
  )
  return response
 
@@ -240,7 +241,7 @@ def current_agent_access():
   raw=request.cookies.get(VOTING_TERMINAL_ACCESS_COOKIE,"")
   if raw:
    try:
-    restored=voting_terminal_access_serializer().loads(raw,max_age=AGENT_SESSION_HOURS*3600)
+    restored=voting_terminal_access_serializer().loads(raw,max_age=VOTING_RECOVERY_SECONDS)
     if isinstance(restored,dict) and restored.get("agent_id") and restored.get("poll_station") and restored.get("stream"):
      data=restored
      session["voting_agent"]=dict(restored)
@@ -252,7 +253,7 @@ def current_agent_access():
  if data.get("election_id")!=ELECTION_ID:
   session.pop("voting_agent",None)
   return None
- if time.time()-float(data.get("authenticated_at") or 0) > AGENT_SESSION_HOURS*3600:
+ if time.time()-float(data.get("authenticated_at") or 0) > VOTING_RECOVERY_SECONDS:
   session.pop("voting_agent",None)
   return None
  return data
@@ -300,19 +301,26 @@ def pulse_terminal_lease(action="active"):
    session.pop("terminal_pause_message",None)
    return True
   try:
-   error_message=str((response.json() or {}).get("error") or "").strip()
+   result=response.json()
   except (ValueError,TypeError):
-   error_message=""
+   result={}
+  if not isinstance(result,dict):
+   result={}
+  error_message=str(result.get("error") or "").strip()
+  if action=="release":
+   return None
+  if response.status_code==409 and (result.get("reason")=="lease_released" or error_message=="Voting terminal lease not found."):
+   session.pop("terminal_pause_reason",None)
+   session.pop("terminal_pause_message",None)
+   return False
   if "Verification Terminal for this station is not logged in" in error_message:
    session["terminal_pause_reason"]="entrance_terminal_offline"
    session["terminal_pause_message"]=(
     "The Entrance Verification Terminal for this station is logged out. "
     "Please log it back in to allow voting to continue."
    )
-  else:
-   session.pop("terminal_pause_reason",None)
-   session.pop("terminal_pause_message",None)
-  return False
+   return False
+  return None
  except requests.RequestException:
   app.logger.warning("Voting terminal lease pulse failed",exc_info=True)
   return None
@@ -367,8 +375,9 @@ def agent_access_required(fn):
     response=make_response(render_template("terminal_access_lost.html",replaced=True,
                                            voter_verification_base_url=VOTER_VERIFICATION_BASE_URL),403)
     return clear_voting_terminal_access_cookie(response)
-   if lease_ok is True:
-    session["terminal_lease_checked_at"]=time.time()
+   if lease_ok is None:
+    return render_template("terminal_paused.html", reconnecting=True),503,{"Cache-Control":"no-store"}
+   session["terminal_lease_checked_at"]=time.time()
   return fn(*args,**kwargs)
  return wrapped
 
@@ -698,9 +707,14 @@ def agent_access():
  )}
  session["voting_agent"]["authenticated_at"]=time.time()
  session.permanent=True
- if not pulse_terminal_lease("active"):
-  session.pop("voting_agent",None)
-  return Response("The Voting Terminal reservation could not be confirmed. Return to the Voting Terminal login and try again.",status=409)
+ lease_ok=pulse_terminal_lease("active")
+ if lease_ok is not True:
+  if lease_ok is False and session.get("terminal_pause_reason")!="entrance_terminal_offline":
+   session.pop("voting_agent",None)
+   return redirect(f"{VOTER_VERIFICATION_BASE_URL}/login?mode=voting")
+  response=make_response(render_template("terminal_paused.html",reconnecting=True),503)
+  response.headers["Cache-Control"]="no-store"
+  return set_voting_terminal_access_cookie(response,session["voting_agent"])
  session["terminal_lease_checked_at"]=time.time()
  response=redirect(url_for("stream_control"))
  return set_voting_terminal_access_cookie(response,session["voting_agent"])
@@ -714,12 +728,15 @@ def healthz():
 @app.get("/terminal-login")
 def terminal_login():
  """Public entry point for a voting device before it has an SSO session."""
+ if current_agent_access():
+  return redirect(url_for("stream_control"))
  return redirect(f"{VOTER_VERIFICATION_BASE_URL}/login?mode=voting")
 
 
 @app.get("/terminal-logout")
 def terminal_logout():
- pulse_terminal_lease("release")
+ if current_agent_access() and pulse_terminal_lease("release") is None:
+  return Response("The terminal could not sign out while the connection is unavailable. Try signing out again when the connection returns.",status=503)
  session.clear()
  return clear_voting_terminal_access_cookie(redirect(f"{VOTER_VERIFICATION_BASE_URL}/login?mode=voting"))
 
