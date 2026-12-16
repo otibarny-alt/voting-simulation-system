@@ -1270,3 +1270,24 @@ body.photo-zoom-open{overflow:hidden;}
  background: white;
  border-radius: 5px;
 }
+
+/* Keep the title and both logos together over the legacy ballot rules. */
+h2.voting-terminal-ribbon {
+ display:flex !important;
+ flex-flow:row nowrap;
+ align-items:center;
+ justify-content:center;
+ gap:clamp(5px,1.5vw,16px);
+ padding:clamp(8px,1.4vw,16px) clamp(6px,1.5vw,18px) !important;
+}
+h2.voting-terminal-ribbon > span {
+ font-size:clamp(.83rem,4vw,2.125rem);
+ white-space:nowrap;
+ letter-spacing:normal;
+}
+h2.voting-terminal-ribbon > .voting-terminal-ribbon-logo {
+ height:clamp(24px,7vw,54px);
+ width:auto;
+ max-width:23%;
+ object-fit:contain;
+}
