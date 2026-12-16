@@ -9770,7 +9770,7 @@ def id_serial_lookup():
  if request.method=="POST":
   supplied=request.form.get("csrf_token","")
   if not supplied or not hmac.compare_digest(supplied,token):
-   error="Security token expired. Reload the page and try again."
+   error="This page has expired. Refresh it and try again."
   elif not lookup_terminal:
    terminal_id=str(request.form.get("terminal_id") or "").strip()
    terminal_password=str(request.form.get("terminal_password") or "")
@@ -9830,14 +9830,14 @@ def id_serial_lookup():
       else:
        session["serial_lookup_terminal"]=lookup_terminal
        session.modified=True
-       response=redirect(url_for("id_serial_lookup"))
+       response=redirect(url_for("id_serial_lookup"),code=303)
        response.set_cookie(SERIAL_LOOKUP_DEVICE_COOKIE,device_token,max_age=60*60*24*30,
                            secure=True,httponly=True,samesite="Lax")
        return response
      except Exception as exc:
       app.logger.exception("Serial Lookup terminal lease could not be reserved")
       lookup_terminal=None
-      error="Unable to reserve this Serial Lookup terminal because its shared session database is unavailable. Ask the administrator to verify SERIAL_LOOKUP_DATABASE_URL or MASTER_REGISTER_DATABASE_URL on Render."
+      error="The lookup terminal could not sign in right now. Please try again in a moment."
   else:
    national_id=clean_national_id(request.form.get("national_id"))
    if not re.fullmatch(r"\d{7,8}",national_id):
@@ -9856,7 +9856,7 @@ def id_serial_lookup():
        error=("This voter is registered at " + (polling_station or "another polling station") +
               ". This lookup terminal is restricted to " + assigned_station + ".")
      if not row:
-      error="No voter record was found for that National ID."
+      error="We couldn’t find a voter with that National ID. Check the number and try again."
      elif not serial_no and not error:
       error="This voter record does not have a serial number."
      elif serial_no and not error:
@@ -9867,7 +9867,7 @@ def id_serial_lookup():
     except Exception as exc:
      app.logger.exception("Standalone ID-to-serial lookup failed")
      serial_no=None;full_name=None;polling_station=None
-     error="The voters register or voting-status service is temporarily unavailable: "+str(exc)
+     error="We couldn’t complete the lookup right now. Please try again in a moment."
  response=make_response(render_template("admin_id_serial_lookup.html",csrf_token=token,
                         national_id=national_id,serial_no=serial_no,full_name=full_name,
                         polling_station=polling_station,error=error,lookup_terminal=lookup_terminal))
