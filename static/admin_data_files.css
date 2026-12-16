@@ -1,0 +1,40 @@
+.admin-files-page{margin:0;background:#f5f3ee;color:#202820;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.admin-files-page,.admin-files-page *{box-sizing:border-box}
+.admin-files-page #global-main-dashboard-nav{width:100%;margin:0;max-width:none;padding:.65rem max(1rem,calc((100% - 1240px)/2));justify-content:flex-start;gap:.5rem;background:#ece9df}
+.admin-files-page #global-main-dashboard-nav a{min-height:44px;padding:.55rem .8rem!important;margin:0!important;border:1px solid #cfc9bc!important;border-radius:7px!important;background:#fffdf8!important;color:#25342a!important;font-size:.88rem!important;box-shadow:none!important;text-shadow:none!important}
+.admin-files-page .admin-files-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.65rem 1.2rem;padding:.65rem max(1rem,calc((100% - 1240px)/2));background:#202c25;color:#fff}
+.admin-files-header nav{display:flex;align-items:center;flex-wrap:wrap;gap:.25rem 1rem}
+.admin-files-header nav a,.admin-files-header nav button{display:inline-flex;min-height:44px;align-items:center;margin:0;padding:.25rem;color:#fff;font-size:.87rem;text-underline-offset:.2em}
+.admin-files-page .data-admin{width:min(100%,1280px);max-width:none;margin:0 auto;padding:clamp(16px,3vw,36px) clamp(14px,3vw,32px) 60px}
+.admin-files-hero{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:clamp(20px,4vw,44px);background:#27382d;color:#fff9ed;border-radius:16px;border-left:5px solid #e68d45}
+.admin-files-hero h1{font-size:clamp(2rem,4vw,3.35rem);line-height:1.06;letter-spacing:-.045em;margin:0 0 .55rem}
+.admin-files-hero p{margin:0;line-height:1.5;color:#ede8d9}
+.admin-files-jumps{display:flex;flex-wrap:wrap;gap:.35rem .65rem;padding:14px 0;border-bottom:1px solid #dcd7cc}
+.admin-files-jumps a{display:inline-flex;align-items:center;min-height:44px;padding:.5rem .7rem;border-radius:8px;color:#293e30;font-size:.87rem;font-weight:700;text-decoration:none}
+.admin-files-jumps a:hover{background:#e9e5db;text-decoration:underline}
+.admin-files-group{margin-top:clamp(24px,4vw,42px);scroll-margin-top:16px}
+.admin-files-group>h2{margin:0 0 12px;font-size:clamp(1.2rem,2vw,1.5rem);letter-spacing:-.02em}
+.admin-files-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.admin-files-page .data-panel{min-width:0;margin:0;padding:clamp(15px,2.4vw,23px);border:1px solid #dfdbd1;border-radius:13px;background:#fffdf8;box-shadow:0 2px 5px #28382d0a;scroll-margin-top:12px;overflow-wrap:anywhere}
+.admin-files-page .data-panel h3{margin:0 0 8px;font-size:1.13rem;line-height:1.3}
+.admin-files-page .data-panel p{margin:0 0 12px;color:#465047;font-size:.93rem;line-height:1.55}
+.admin-files-page #terminal-reset{background:#fff5e7;border-color:#e6bf92}
+.admin-files-page .reset-danger{background:#fff4f1;border-color:#dba59d}
+.admin-files-page #closed-stream-administration:has(table),.admin-files-page #master-register-database,.admin-files-grid>.data-warning{grid-column:1/-1}
+.admin-files-page .verification-admin-actions,.admin-files-page .data-actions{gap:8px}
+.admin-files-page .verification-admin-link,.admin-files-page .master-action,.admin-files-page .reopen-stream-btn,.admin-files-page .download-current,.admin-files-page .data-upload button{display:inline-flex;align-items:center;min-height:44px;max-width:100%;padding:.55rem .85rem;border:1px solid #c9d2c8;border-radius:7px;background:#edf2ec;color:#23372a!important;font:700 .86rem/1.35 system-ui,sans-serif;text-decoration:none;white-space:normal;text-align:left;overflow-wrap:anywhere}
+.admin-files-page .verification-admin-link:hover,.admin-files-page .download-current:hover{background:#dae7da;text-decoration:underline}
+.admin-files-page .usage-link,.admin-files-page .data-upload button{background:#f2ba82;color:#2d241a!important;border-color:#f2ba82;gap:.6rem}
+.admin-files-page .reset-danger .verification-admin-link{background:#8b3028;color:#fff!important;border-color:#8b3028}
+.admin-files-page .data-current{background:#f4f2e9;border-color:#e1ded3}
+.admin-files-page .data-upload input[type=file]{max-width:100%;margin:7px 0 10px;padding:8px;background:#fff}
+.admin-files-page .data-upload small{display:block;margin-top:8px;color:#465047}
+.admin-files-page :focus-visible{outline:3px solid #815018;outline-offset:3px}
+@media(max-width:680px){
+ .admin-files-grid{grid-template-columns:minmax(0,1fr)}
+ .admin-files-page .admin-files-header{align-items:flex-start;flex-direction:column}
+ .admin-files-header nav{gap:0 .75rem}
+ .admin-files-jumps{gap:0 .3rem}
+ .admin-files-jumps a{padding-inline:.45rem}
+ .admin-files-page .data-actions>*{flex:1 1 160px}
+}
