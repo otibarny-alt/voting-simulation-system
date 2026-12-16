@@ -650,6 +650,8 @@ def apply_party_branding_to_html(response):
    if main_link or licence_link:
     dashboard_link=f'<nav id="global-main-dashboard-nav" aria-label="Main navigation">{main_link}{licence_link}</nav>'
     html=re.sub(r"(?i)(<body(?:\s[^>]*)?>)",lambda match:match.group(1)+dashboard_link,html,count=1)
+  if 'class="odm-verification-ribbon voting-terminal-ribbon"' in html:
+   response.headers["Cache-Control"]="private, no-store"
   response.set_data(html)
   response.headers["Content-Length"]=str(len(response.get_data()))
  except Exception:
@@ -4343,7 +4345,7 @@ def home():
   return Response("Station voting method is missing. Reset and pair the terminals again.",status=409)
  session.pop("post_reset_new_stream_locked",None)
  ready,lock,row=voting_stream_ready()
- return render_template("verify.html",stream_ready=ready,stream_row=row)
+ return render_template("voting_terminal_ribbon.html",stream_ready=ready,stream_row=row)
 
 @app.get("/next-voter")
 @agent_access_required
@@ -4367,7 +4369,7 @@ def start():
  ready,lock,ss=voting_stream_ready()
  if not ready:
   return render_template(
-   "verify.html",
+   "voting_terminal_ribbon.html",
    stream_ready=False,
    stream_row=ss,
    error="Serial-number entry is blocked until this computer has been assigned to an opened voting stream and the pre-opening report has been generated."
@@ -4375,31 +4377,31 @@ def start():
 
  serial_no=request.form.get("serial_no","").strip()
  if not serial_no:
-  return render_template("verify.html",stream_ready=True,stream_row=ss,error="Enter the voter's membership serial number or National ID.")
+  return render_template("voting_terminal_ribbon.html",stream_ready=True,stream_row=ss,error="Enter the voter's membership serial number or National ID.")
  geo={k:lock.get(k,"") for k in ("session_date","county","constituency","ward","poll_station","stream")}
 
  try:
   row=lookup_member_for_verification(serial_no)
  except Exception as e:
-  return render_template("verify.html",error=f"Unable to verify voter from the membership lookup sources: {e}")
+  return render_template("voting_terminal_ribbon.html",error=f"Unable to verify voter from the membership lookup sources: {e}")
  if not row:
-  return render_template("verify.html",stream_ready=True,stream_row=ss,error=f"No voter record was found for membership serial number or National ID {serial_no}.")
+  return render_template("voting_terminal_ribbon.html",stream_ready=True,stream_row=ss,error=f"No voter record was found for membership serial number or National ID {serial_no}.")
 
  member=member_view(row)
  voter=clean_national_id(member.get("national_id"))
  if not voter:
-  return render_template("verify.html",error="The matched membership record has no valid National ID and cannot proceed to voting.")
+  return render_template("voting_terminal_ribbon.html",error="The matched membership record has no valid National ID and cannot proceed to voting.")
 
  previous=previous_vote(voter)
  if previous:
-  return render_template("verify.html",error=already_voted_message(voter,previous["poll_station"],previous["stream"]))
+  return render_template("voting_terminal_ribbon.html",error=already_voted_message(voter,previous["poll_station"],previous["stream"]))
 
  try:
   entrance_ok,entrance_message,entrance_approval=entrance_approval_status(voter,geo.get("poll_station",""),geo.get("stream",""))
  except Exception as e:
-  return render_template("verify.html",stream_ready=True,stream_row=ss,error=f"Unable to check entrance approval: {e}")
+  return render_template("voting_terminal_ribbon.html",stream_ready=True,stream_row=ss,error=f"Unable to check entrance approval: {e}")
  if not entrance_ok:
-  return render_template("verify.html",stream_ready=True,stream_row=ss,error=f"VOTING NOT ALLOWED: {entrance_message}")
+  return render_template("voting_terminal_ribbon.html",stream_ready=True,stream_row=ss,error=f"VOTING NOT ALLOWED: {entrance_message}")
 
  membership_station = member.get("polling_station_key") or member.get("polling_station_label") or ""
  locked_station = geo.get("poll_station","")
@@ -4447,26 +4449,26 @@ def begin_verified_ballot():
  previous=previous_vote(voter)
  if previous:
   clear_voter_state()
-  return render_template("verify.html",error=already_voted_message(voter,previous["poll_station"],previous["stream"]))
+  return render_template("voting_terminal_ribbon.html",error=already_voted_message(voter,previous["poll_station"],previous["stream"]))
  geo=session.get("geo",{})
  lock=terminal_lock()
  if not lock or any(geo.get(k,"")!=lock.get(k,"") for k in ("session_date","county","constituency","ward","poll_station","stream")):
   clear_voter_state()
-  return render_template("verify.html",error="Terminal stream verification changed. Restart voter verification.")
+  return render_template("voting_terminal_ribbon.html",error="Terminal stream verification changed. Restart voter verification.")
  ss=stream_session(geo.get("poll_station",""),geo.get("stream",""),geo.get("session_date"))
  if not ss or ss["closed_at"]:
   clear_voter_state()
-  return render_template("verify.html",error="This stream is not open for simulated voting.")
+  return render_template("voting_terminal_ribbon.html",error="This stream is not open for simulated voting.")
  if not session.get("entrance_approval_checked") or not session.get("entrance_approval"):
   clear_voter_state()
-  return render_template("verify.html",error="Entrance approval was not checked. Restart voter verification.")
+  return render_template("voting_terminal_ribbon.html",error="Entrance approval was not checked. Restart voter verification.")
  try:
   approval_claimed,approval_message=consume_entrance_approval(voter,geo.get("poll_station",""),geo.get("stream",""))
  except Exception as e:
-  return render_template("verify.html",stream_ready=True,stream_row=ss,error=f"Unable to claim entrance approval: {e}")
+  return render_template("voting_terminal_ribbon.html",stream_ready=True,stream_row=ss,error=f"Unable to claim entrance approval: {e}")
  if not approval_claimed:
   clear_voter_state()
-  return render_template("verify.html",error=f"VOTING NOT ALLOWED: {approval_message}")
+  return render_template("voting_terminal_ribbon.html",error=f"VOTING NOT ALLOWED: {approval_message}")
  session["voter_id"]=voter
  session["entrance_approval_consumed"]=True
  session["choices"]={}
@@ -4621,7 +4623,7 @@ def cast():
  if existing:
   c.close()
   clear_voter_state()
-  return render_template("verify.html",error=already_voted_message(voter,existing["poll_station"],existing["stream"]))
+  return render_template("voting_terminal_ribbon.html",error=already_voted_message(voter,existing["poll_station"],existing["stream"]))
  prepared=[]; session_date=geo.get("session_date") or today_iso(); recorded_at=kenya_now().isoformat(timespec="seconds")
  try:
   for e in contests:
