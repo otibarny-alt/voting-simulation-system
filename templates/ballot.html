@@ -1,10 +1,8 @@
-<!doctype html><link rel=stylesheet href=/static/style.css><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
+{% from 'voting_ribbon.html' import voting_ribbon %}
+<!doctype html><link rel=stylesheet href="/static/style.css?v=ballot-ribbon-1"><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
 <body class="voting-terminal-screen"><header><b>{{e.title}} — Training Ballot</b><span>Ballot {{step+1}} of {{total}}</span></header>
 <div class=demo>TRAINING / SIMULATION ONLY — not an official ballot.</div>
 <div class=wrap>
-<div class="odm-screen-header project-screen-brand">
- <img src="/static/odm_screen_header.png" alt="Orange Democratic Movement" class="odm-screen-header-image">
-</div>
 <div class=card>
 {% set vote_titles = {
   'governor': 'Governor Vote',
@@ -13,7 +11,7 @@
   'mna': 'MP Vote',
   'mca': 'MCA Vote'
 } %}
-<h2 class="ballot-vote-title ballot-vote-title-{{e.key}}">{{ vote_titles.get(e.key, e.title ~ ' Vote') }}</h2>
+{{ voting_ribbon(vote_titles.get(e.key, e.title ~ ' Vote'), 'ballot-vote-title ballot-vote-title-' ~ e.key, party_brand is not defined or party_brand.code == 'ODM') }}
 {% if error %}<div class=vote-error>{{error}}</div>{% endif %}
 <div id=selection_status class=muted aria-live=polite>Select one candidate to continue.</div>
 <form method=post id="ballotForm">

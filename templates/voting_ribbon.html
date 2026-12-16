@@ -1,0 +1,11 @@
+{% macro voting_ribbon(title, css, show_logos) %}
+<h2 class="{{ css }} voting-terminal-ribbon">
+ {% if show_logos %}
+ <img class="voting-terminal-ribbon-logo" src="{{ url_for('static', filename='voting_terminal_odm_logo.webp') }}" alt="Orange Democratic Movement" width="750" height="750">
+ {% endif %}
+ <span>{{ title }}</span>
+ {% if show_logos %}
+ <img class="voting-terminal-ribbon-logo" src="{{ url_for('static', filename='voting_terminal_necc_logo.png') }}" alt="National Elections Coordinating Committee" width="157" height="82">
+ {% endif %}
+</h2>
+{% endmacro %}
