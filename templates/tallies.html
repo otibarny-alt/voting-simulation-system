@@ -70,11 +70,12 @@
 <div class=participation>
 <h3>Voter Participation Summary</h3>
 <div class=summary-grid>
-<div class="summary-box"><span>Electronic Ballots Cast</span><strong>{{s.electronic_votes_cast}}</strong></div>
-<div class="summary-box"><span>Paper Ballots Cast</span><strong>{{s.paper_votes_cast}}</strong></div>
-<div class="summary-box"><span>Total Ballots Cast</span><strong>{{s.total_votes_cast}}</strong></div>
+<div class="summary-box"><span>Valid Electronic Votes</span><strong>{{s.electronic_votes_cast}}</strong></div>
+<div class="summary-box"><span>Valid Paper Votes</span><strong>{{s.paper_votes_cast}}</strong></div>
+<div class="summary-box"><span>Total Valid Votes</span><strong>{{s.total_votes_cast}}</strong></div>
 <div class="summary-box"><span>Registered Voters — Polling Station</span><strong>{{s.stream_registered_total}}</strong></div>
-<div class="summary-box"><span>Category Participation</span><strong>{{s.total_participation}}</strong></div>
+<div class="summary-box"><span>Total Participants</span><strong>{{s.total_participation}}</strong></div>
+{% if s.issued_without_counted_vote is not none %}<div class="summary-box"><span>Issued Without a Counted Vote</span><strong>{{s.issued_without_counted_vote}}</strong></div>{% endif %}
 </div>
 <h4>Candidate Votes Per Stream</h4>
 <table><tr><th>Stream</th><th>Candidate Votes</th><th>Registered Voters</th></tr>

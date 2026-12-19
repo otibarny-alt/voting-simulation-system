@@ -89,7 +89,7 @@ SMTP_FROM_EMAIL=os.getenv("SMTP_FROM_EMAIL",SMTP_USERNAME).strip()
 SMTP_FROM_NAME=os.getenv("SMTP_FROM_NAME","ODM Training Tally Reports").strip()
 SMTP_USE_TLS=os.getenv("SMTP_USE_TLS","true").strip().lower() not in ("0","false","no")
 SMTP_USE_SSL=os.getenv("SMTP_USE_SSL","false").strip().lower() in ("1","true","yes")
-TALLY_REPORT_FORMAT_VERSION="V23.223-cumulative-reclose-v2"
+TALLY_REPORT_FORMAT_VERSION="V23.223-ballot-issuance-v3"
 
 ELECTIONS=[
  ("governor","Governor",6),("senator","Senator",6),
@@ -3138,7 +3138,7 @@ def locked_stream_vote_count(lock):
  c.close()
  return n
 
-def stream_distinct_voter_count(ref):
+def stream_distinct_voter_count(ref, issued=None):
  # A completed simulated ballot writes one row per election. Count distinct
  # voter sessions so a stream with zero actual participants cannot produce
  # or deposit an empty tally PDF.
@@ -3172,7 +3172,65 @@ def stream_distinct_voter_count(ref):
   except Exception as exc:
    app.logger.warning("Could not read preserved central votes for %s / %s: %s",station,stream,exc)
  paper_count=paper_stream_participant_count(ref)
- return max(local_count,central_count,paper_count)
+ if issued is None:
+  issued=stream_ballots_issued([ref])[0]
+ return max(local_count,central_count,paper_count,issued or 0)
+
+def stream_ballots_issued(streams):
+ """Read anonymous issuance counts for closed streams in one database round trip."""
+ counts=[None]*len(streams)
+ if not DATABASE_URL:
+  return counts
+ lookups=[]
+ for index,ref in enumerate(streams):
+  if not all(ref.get(key) for key in ("poll_station","stream","session_date","closed_at")):
+   continue
+  try:
+   closed_at=datetime.fromisoformat(str(ref["closed_at"]).replace("Z","+00:00"))
+  except ValueError:
+   continue
+  if closed_at.tzinfo is None:
+   closed_at=closed_at.replace(tzinfo=kenya_now().tzinfo)
+  lookups.append(dict(
+   position=index,session_date=str(ref["session_date"]),closed_at=closed_at.isoformat(),
+   county=ref.get("county") or "",constituency=ref.get("constituency") or "",
+   ward=ref.get("ward") or "",poll_station=ref["poll_station"],stream=ref["stream"]
+  ))
+ if not lookups:
+  return counts
+ try:
+  with repository_db() as conn, conn.cursor() as cur:
+   cur.execute("""WITH requested AS (
+      SELECT * FROM jsonb_to_recordset(%s::jsonb) AS r(
+       position INTEGER,session_date TEXT,closed_at TIMESTAMPTZ,
+       county TEXT,constituency TEXT,ward TEXT,poll_station TEXT,stream TEXT)
+    ), claims AS (
+      SELECT DISTINCT ON (a.national_id) a.national_id,a.consumed_at,
+       regexp_replace(lower(a.consumed_station),'[^a-z0-9]+','','g') AS station_key,
+       regexp_replace(lower(a.consumed_stream),'[^a-z0-9]+','','g') AS stream_key,
+       UPPER(COALESCE(v.verified_by,''))='PAPER_BALLOT' AS is_paper
+      FROM voter_admission_approvals a
+      LEFT JOIN voter_status v ON v.election_id=a.election_id AND v.national_id=a.national_id
+      WHERE a.election_id=%s AND a.consumed_at IS NOT NULL
+      ORDER BY a.national_id,a.consumed_at DESC
+    )
+    SELECT r.position,
+      COUNT(c.national_id) FILTER (WHERE NOT c.is_paper)
+      + GREATEST(COUNT(c.national_id) FILTER (WHERE c.is_paper),
+                 COALESCE(p.paper_voter_count,0)) AS issued
+    FROM requested r
+    LEFT JOIN simulation_paper_tally_submissions p
+      USING (session_date,county,constituency,ward,poll_station,stream)
+    LEFT JOIN claims c ON c.consumed_at<=r.closed_at
+      AND c.station_key=regexp_replace(lower(r.poll_station),'[^a-z0-9]+','','g')
+      AND c.stream_key=regexp_replace(lower(r.stream),'[^a-z0-9]+','','g')
+    GROUP BY r.position,p.paper_voter_count""",(json.dumps(lookups),ELECTION_ID))
+   for row in cur.fetchall():
+    counts[row["position"]]=int(row["issued"])
+ except Exception:
+  app.logger.exception("Could not read ballots issued for closed streams")
+ return counts
+
 
 def paper_stream_participant_count(ref):
  """Largest category total in the locked paper-tally submission."""
@@ -5147,6 +5205,14 @@ def dashboard_vote_methods(payload):
   known=all(p is not None for p in parts) and electronic+paper==total
   stream.update(electronic_votes_cast=electronic if known else None,
                 paper_votes_cast=paper if known else None,total_votes_cast=total)
+ # Use the same issuance count for every contest on a closed stream.
+ for stream,issued in zip(streams,stream_ballots_issued(streams)):
+  if issued is not None:
+   stream["participants"]=max(issued,stream["candidate_selections"])
+  stream["ballots_issued"]=issued
+  stream["issued_without_counted_vote"]=(issued-stream["candidate_selections"]
+    if issued is not None and issued>=stream["candidate_selections"] else None)
+ totals["participants"]=sum(int(s.get("participants") or 0) for s in streams)
  for key in ("electronic_votes_cast","paper_votes_cast"):
   totals[key]=sum(stream[key] for stream in streams) if all(stream[key] is not None for stream in streams) else None
  totals["total_votes_cast"]=int(totals.get("candidate_selections") or 0)
@@ -5181,7 +5247,6 @@ def party_scoped_dashboard_payload(payload,party_code):
  totals=dict(result.get("totals") or {})
  totals["candidate_selections"]=sum(int(s.get("candidate_selections") or 0) for s in scoped_streams)
  totals["skipped"]=sum(int(s.get("skipped") or 0) for s in scoped_streams)
- totals["participants"]=sum(int(s.get("participants") or 0) for s in scoped_streams)
  result["totals"]=totals
  return dashboard_vote_methods(result)
 
@@ -6118,11 +6183,13 @@ def tallies():
   except (TypeError,ValueError):paper_category_totals={}
  if not isinstance(paper_category_totals,dict):paper_category_totals={}
 
- # Do not generate or display any tally/general report for a closed stream
- # that recorded no completed simulated voter session. This check happens
- # before candidate lookups, tally aggregation, GPS work or PDF deposition.
- report_ref=lock or closed_stream_cookie() or {}
- if stream_distinct_voter_count(report_ref) <= 0:
+ # Require either recorded participation or issued ballots for a closing report.
+ report_ref=dict(lock or closed_stream_cookie() or {},closed_at=row["closed_at"])
+ issued=stream_ballots_issued([report_ref])[0]
+ if issued is None and paper_submission.get("paper_voter_count") is not None:
+  issued=int(paper_submission["paper_voter_count"])
+ participants=stream_distinct_voter_count(report_ref,issued)
+ if participants <= 0:
   return render_template(
    "no_voting_report.html",
    poll_station=report_ref.get("poll_station", ""),
@@ -6288,7 +6355,9 @@ def tallies():
    "electronic_votes_cast":electronic_cast,
    "paper_votes_cast":paper_cast,
    "total_votes_cast":election_cast,
-   "total_participation":election_participation,
+   "total_participation":max(participants,election_participation),
+   "issued_without_counted_vote":(issued-election_cast
+     if issued is not None and issued>=election_cast else None),
    "stream_registered_total":stream_registered_total,
    "station_registered_total":station_registered_total,
    "streams":stream_summary,"stations":station_summary})
@@ -6695,10 +6764,9 @@ def deposit_report():
  except Exception as exc:
   app.logger.warning("Paper-tally readiness check failed before report deposit: %s",exc)
   return jsonify({"ok":False,"error":"Final report paused: paper-voter records could not be confirmed."}),503
- # Never create an empty repository report. A formally closed stream must
- # also have at least one completed simulated voter session.
+ # A closed stream must have recorded participation or issued ballots.
  try:
-  participants=stream_distinct_voter_count(ref)
+  participants=stream_distinct_voter_count(dict(ref,closed_at=row["closed_at"]))
  except MixedVotingMethods as exc:
   return jsonify(ok=False,error=str(exc)),409
  except Exception:
@@ -11132,7 +11200,7 @@ def email_tally():
  if election not in allowed:
   return jsonify({"ok":False,"error":"Invalid tally report."}),400
  ref=lock or closed_stream_cookie() or {}
- if stream_distinct_voter_count(ref) < 1:
+ if stream_distinct_voter_count(dict(ref,closed_at=row["closed_at"])) < 1:
   return jsonify({
    "ok":False,
    "no_votes":True,
