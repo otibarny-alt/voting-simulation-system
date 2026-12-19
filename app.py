@@ -5191,6 +5191,90 @@ def add_candidate_vote_methods(stream,candidate_id,row):
   methods[candidate_id]=(previous[0]+int(electronic),previous[1]+int(paper))
 
 
+_DASHBOARD_LICENSE_CACHE={"at":0.0,"rows":None}
+_DASHBOARD_LICENSE_LOCK=threading.Lock()
+
+
+def dashboard_license_rows(party_code):
+ """Aggregate delivered production licenses by electoral area without exposing purchases."""
+ party_code=party_code or active_report_party_code()
+ with _DASHBOARD_LICENSE_LOCK:
+  cached=_DASHBOARD_LICENSE_CACHE
+  now=time.monotonic()
+  if cached.get("party")==party_code and now-cached["at"]<15:
+   return cached["rows"]
+  rows=load_dashboard_license_rows(party_code)
+  cached.update(at=now,party=party_code,rows=rows)
+  return rows
+
+
+def load_dashboard_license_rows(party_code):
+ if not DATABASE_URL:
+  return None
+ from terminal_licensing import stream_key
+ try:
+  init_terminal_lock_db()
+  init_repository_db()
+  required={key for key,_,_ in ELECTIONS}
+  def area_key(county,constituency,ward,station,stream):
+   return tuple(station_key(value) for value in (county,constituency,ward,station,stream))
+
+  with central_control_db() as conn, conn.cursor() as cur:
+   cur.execute("SELECT to_regclass('terminal_stream_licenses') AS table_name")
+   if not cur.fetchone()["table_name"]:
+    return []
+   cur.execute("""SELECT DISTINCT child.stream_key
+    FROM terminal_stream_licenses child
+    JOIN terminal_stream_licenses delivery ON delivery.id=COALESCE(child.bulk_order_id,child.id)
+    WHERE child.mode='production' AND child.state='paid' AND child.bulk_stream_keys IS NULL
+      AND delivery.mode=child.mode AND delivery.state='paid' AND delivery.emailed_at IS NOT NULL""")
+   issued={row["stream_key"] for row in cur.fetchall()}
+   if not issued:
+    return []
+   cur.execute("""SELECT l.session_date,l.county,l.constituency,l.ward,l.poll_station,
+                         l.stream,l.locked_at,l.closed_at,
+     ARRAY(SELECT DISTINCT p.election FROM simulation_pdf_reports p
+           WHERE p.party_code=%s AND p.session_date=l.session_date
+             AND p.county=l.county AND p.constituency=l.constituency AND p.ward=l.ward
+             AND p.poll_station=l.poll_station AND p.stream=l.stream
+             AND p.closed_at=l.closed_at AND NOT p.withdrawn) AS reports
+    FROM simulation_terminal_locks l
+    ORDER BY l.session_date DESC,l.locked_at DESC""",(party_code,))
+   locks={}
+   for row in cur.fetchall():
+    key=area_key(row["county"],row["constituency"],row["ward"],row["poll_station"],row["stream"])
+    locks.setdefault(key,row)
+   cur.execute("""SELECT DISTINCT county,constituency,ward,poll_station,stream
+    FROM simulation_opening_pdf_reports WHERE party_code=%s""",(party_code,))
+   opening_reports={area_key(row["county"],row["constituency"],row["ward"],row["poll_station"],row["stream"])
+                    for row in cur.fetchall()}
+
+  areas={}
+  for assignment in terminal_assignment_rows():
+   key=stream_key(assignment)
+   if key not in issued:
+    continue
+   issued.remove(key)
+   geo=tuple(assignment.get(field) or "" for field in ("county","constituency","ward"))
+   identity=area_key(*geo,assignment["polling_station"],assignment["stream"])
+   lock=locks.get(identity)
+   if lock and lock["locked_at"] and lock["closed_at"] and required.issubset(lock["reports"]):
+    status="used"
+   elif (lock and lock["locked_at"]) or identity in opening_reports:
+    status="pending"
+   else:
+    status="unused"
+   area=areas.setdefault(geo,dict(zip(("county","constituency","ward"),geo),issued=0,used=0,pending=0,unused=0))
+   area["issued"]+=1
+   area[status]+=1
+  if issued:
+   app.logger.warning("Dashboard licence counts omit %d delivered keys missing from current stream assignments",len(issued))
+  return list(areas.values())
+ except Exception:
+  app.logger.exception("Dashboard licence counts could not be loaded")
+  return None
+
+
 def dashboard_vote_methods(payload):
  """Summarize provenance only where it reconciles with the displayed total."""
  streams=payload.get("streams") or []
@@ -5216,6 +5300,7 @@ def dashboard_vote_methods(payload):
  for key in ("electronic_votes_cast","paper_votes_cast"):
   totals[key]=sum(stream[key] for stream in streams) if all(stream[key] is not None for stream in streams) else None
  totals["total_votes_cast"]=int(totals.get("candidate_selections") or 0)
+ payload["license_areas"]=dashboard_license_rows(payload.get("party_code"))
  return payload
 
 
