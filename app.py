@@ -96,6 +96,11 @@ ELECTIONS=[
  ("woman_rep","Woman Rep",6),("mna","MNA",6),("mca","MCA",6)
 ]
 
+# The existing five-contest deployment can enable the presidential contest
+# when its approved roster is ready.
+if os.getenv("ENABLE_PRESIDENTIAL_BALLOT", "").strip().lower() in {"1", "true", "yes"}:
+ ELECTIONS.insert(0,("president","President",6))
+
 def con():
  # Deployed training terminals can briefly overlap during reset/reopen. Give
  # SQLite time to finish the other request instead of returning a bare HTTP 500.
@@ -978,6 +983,7 @@ def candidate_portal_catalog(geo, party_code=None, *, include_email=False):
    "membership_no":str(row.get("membership_no","")).strip(),
    "bio":str(row.get("bio","")).strip(),
    "photo_url":row.get("photo_url"),
+   "running_mate":row.get("running_mate") if isinstance(row.get("running_mate"),dict) else None,
    "county":str(row.get("county","")).strip(),
    "constituency":str(row.get("constituency","")).strip(),
    "ward":str(row.get("ward","")).strip(),
@@ -8058,13 +8064,19 @@ def _emergency_ballot_sections(geo,requested):
    item=dict(candidate)
    photo=str(item.get("photo_url") or "").strip()
    item["preview_photo_url"]=urljoin(CANDIDATE_PORTAL_BASE_URL.rstrip("/")+"/",photo) if photo else ""
+   if item.get("running_mate"):
+    mate=dict(item["running_mate"])
+    mate_photo=mate.get("photo_url")
+    mate["preview_photo_url"]=urljoin(CANDIDATE_PORTAL_BASE_URL.rstrip("/")+"/",mate_photo) if mate_photo else ""
+    item["running_mate"]=mate
    candidates.append(item)
   # Do not remove the sole candidate from the voting catalogue.  This rule is
   # deliberately confined to paper-ballot generation.
   if len(candidates)>=2:
    candidate_rows=(len(candidates)+1)//2
+   ticket_rows=sum(any(c.get("running_mate") for c in candidates[i:i+2]) for i in range(0,len(candidates),2))
    sections.append({"key":key,"title":title,"candidates":candidates,
-                    "preview_min_height_mm":210+max(0,candidate_rows-4)*19})
+                    "preview_min_height_mm":210+max(0,candidate_rows-4)*19+ticket_rows*19})
   elif len(candidates)==1 and requested==key:
    raise ValueError(
     f"Ballot printing is not allowed for {title}: {candidates[0].get('name') or 'the approved candidate'} "
@@ -8106,7 +8118,7 @@ def admin_emergency_ballots():
    preview_error=str(exc)
  return render_template("admin_emergency_ballots.html",filters=filters,
                         options=_register_hierarchy_options(filters),
-                        positions=[("all","All five positions")]+[(key,title) for key,title,_ in ELECTIONS],
+                        positions=[("all","All positions")]+[(key,title) for key,title,_ in ELECTIONS],
                         requested_position=requested,copies=copies,preview_requested=preview_requested,
                         preview_sections=preview_sections,preview_geo=preview_geo,preview_error=preview_error,
                         candidate_portal_base_url=CANDIDATE_PORTAL_BASE_URL)
@@ -8145,7 +8157,9 @@ def download_emergency_ballots_pdf():
    for section in sections:
     position,title=section["key"],section["title"]
     candidate_rows=(len(section["candidates"])+1)//2
-    page_height=A5[1]+max(0,candidate_rows-4)*19*mm
+    ticket_rows=sum(any(c.get("running_mate") for c in section["candidates"][i:i+2])
+                    for i in range(0,len(section["candidates"]),2))
+    page_height=A5[1]+(max(0,candidate_rows-4)+ticket_rows)*19*mm
     page_output=BytesIO()
     doc=SimpleDocTemplate(page_output,pagesize=(A5[0],page_height),leftMargin=8*mm,rightMargin=8*mm,
                           topMargin=7*mm,bottomMargin=7*mm,
@@ -8166,17 +8180,25 @@ def download_emergency_ballots_pdf():
                                       ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
                                       ("LEFTPADDING",(0,0),(-1,-1),3),("RIGHTPADDING",(0,0),(-1,-1),3)]))
     story.extend([Spacer(1,2*mm),detail_table,Spacer(1,3*mm),
-                  Paragraph("Place one clear mark in the box beside ONE candidate only.",name_style),Spacer(1,2*mm)])
+                  Paragraph("Place one clear mark in the box beside one choice.",name_style),Spacer(1,2*mm)])
     cards=[]
     for number,candidate in enumerate(section["candidates"],1):
-     candidate_text=Paragraph(str(escape(candidate.get("name") or "Unnamed candidate")),
-                              ParagraphStyle("CardName",parent=name_style,fontSize=6.6,leading=7.3,fontName="Helvetica"))
-     card=Table([[_ballot_candidate_photo(candidate.get("photo_url")),candidate_text,
-                  Paragraph("[&nbsp;&nbsp;]",ParagraphStyle("VoteBox",parent=styles["Normal"],fontSize=13,alignment=TA_CENTER))]],
-                colWidths=[18*mm,30*mm,15*mm],rowHeights=[17*mm])
-     card.setStyle(TableStyle([("BOX",(0,0),(-1,-1),0.8,colors.black),("INNERGRID",(0,0),(-1,-1),0.35,colors.grey),
-                               ("VALIGN",(0,0),(-1,-1),"MIDDLE"),("ALIGN",(0,0),(0,0),"CENTER"),
-                               ("ALIGN",(-1,0),(-1,0),"CENTER"),("LEFTPADDING",(0,0),(-1,-1),2),("RIGHTPADDING",(0,0),(-1,-1),2)]))
+     card_style=ParagraphStyle("CardName",parent=name_style,fontSize=6.6,leading=7.3,fontName="Helvetica")
+     candidate_text=Paragraph(str(escape(candidate.get("name") or "Unnamed candidate")),card_style)
+     checkbox=Paragraph("[&nbsp;&nbsp;]",ParagraphStyle("VoteBox",parent=styles["Normal"],fontSize=13,alignment=TA_CENTER))
+     card_rows=[[_ballot_candidate_photo(candidate.get("photo_url")),candidate_text,checkbox]]
+     mate=candidate.get("running_mate")
+     if mate:
+      deputy_text=Paragraph("Running mate<br/>"+str(escape(mate.get("name") or "")),card_style)
+      card_rows.append([_ballot_candidate_photo(mate.get("photo_url")),deputy_text,""])
+     card=Table(card_rows,colWidths=[18*mm,30*mm,15*mm],rowHeights=[17*mm]*len(card_rows))
+     card_styles=[("BOX",(0,0),(-1,-1),0.8,colors.black),("INNERGRID",(0,0),(-1,-1),0.35,colors.grey),
+                  ("VALIGN",(0,0),(-1,-1),"MIDDLE"),("ALIGN",(0,0),(0,-1),"CENTER"),
+                  ("ALIGN",(-1,0),(-1,-1),"CENTER"),("LEFTPADDING",(0,0),(-1,-1),2),
+                  ("RIGHTPADDING",(0,0),(-1,-1),2)]
+     if mate:
+      card_styles.append(("SPAN",(-1,0),(-1,-1)))
+     card.setStyle(TableStyle(card_styles))
      cards.append(card)
     card_rows=[]
     for start in range(0,len(cards),2):

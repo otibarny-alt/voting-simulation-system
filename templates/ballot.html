@@ -24,6 +24,12 @@
    {% if c.photo_url %}<img src="{{c.photo_url}}" alt="{{c.name}}">{% else %}<div class="candidate-no-photo">No photo</div>{% endif %}
   </div>
   <div class="candidate-name">{{c.name}}</div>
+  {% if c.running_mate %}
+  <div class="candidate-photo-wrap">
+   {% if c.running_mate.photo_url %}<img src="{{c.running_mate.photo_url}}" alt="{{c.running_mate.name}}">{% endif %}
+  </div>
+  <div class="candidate-name">Running mate<br>{{c.running_mate.name}}</div>
+  {% endif %}
  </label>
 </div>
 {% endfor %}
