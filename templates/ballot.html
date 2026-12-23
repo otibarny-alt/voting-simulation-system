@@ -12,15 +12,15 @@
 <div class=wrap>
 <div class=card>
 {% set vote_titles = {
-  'governor': 'Governor Vote',
-  'senator': 'Senator Vote',
-  'woman_rep': 'Women Rep Vote',
-  'mna': 'MP Vote',
-  'mca': 'MCA Vote'
+  'governor': 'Governor Vote / Kura ya Gavana',
+  'senator': 'Senator Vote / Kura ya Seneta',
+  'woman_rep': 'Women Rep Vote / Kura ya Mwakilishi ya Wanawake',
+  'mna': 'MP Vote / Kura ya Mbunge',
+  'mca': 'MCA Vote / Kura ya MCA'
 } %}
 {{ voting_ribbon(vote_titles.get(e.key, e.title ~ ' Vote'), 'ballot-vote-title ballot-vote-title-' ~ e.key, party_brand is not defined or party_brand.code == 'ODM') }}
 {% if error %}<div class=vote-error>{{error}}</div>{% endif %}
-<div id=selection_status class=muted aria-live=polite>Select one candidate to continue.</div>
+<div id=selection_status class=muted aria-live=polite>Select one candidate to continue / Chagua Mgombeaji mmoja na uendelee</div>
 <form method=post id="ballotForm">
 <div class="candidate-grid">
 {% for c in e.candidates %}
@@ -71,7 +71,7 @@ function updateSelection(){
    const card=r.closest('.candidate-profile-card');
    const name=card?card.querySelector('.candidate-name'):null;
    status.textContent=(name?name.textContent:'Candidate')+' selected.';
- }else status.textContent='Select one candidate to continue.';
+ }else status.textContent='Select one candidate to continue / Chagua Mgombeaji mmoja na uendelee';
 }
 radios.forEach(r=>r.addEventListener('change',updateSelection));
 updateSelection();
