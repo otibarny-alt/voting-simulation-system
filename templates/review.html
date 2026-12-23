@@ -1,5 +1,12 @@
 {% from 'voting_ribbon.html' import voting_ribbon %}
 <!doctype html><link rel=stylesheet href="/static/style.css?v=ballot-ribbon-2"><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
+<style>
+.review-ticket-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;width:100%;margin-bottom:10px}
+.review-ticket-pair .review-ticket-person{min-width:0;text-align:center}
+.review-candidate-card .review-ticket-pair .review-photo{width:100%;max-width:160px;height:auto;aspect-ratio:4/5;margin-inline:auto}
+.review-ticket-pair .review-photo img{width:100%;height:100%;object-fit:cover}
+.review-candidate-card .review-ticket-pair .review-candidate-name{font-size:clamp(.85rem,1.6vw,1.05rem);overflow-wrap:anywhere}
+</style>
 <header><b>Review your nomination choices</b></header><div class=demo>TRAINING / SIMULATION ONLY.</div>
 <div class=wrap>
 <div class=card>{{ voting_ribbon('Review Your Selections', 'pre-opening-ribbon', party_brand is not defined or party_brand.code == 'ODM') }}
@@ -17,14 +24,19 @@
 {% set picked=choices.get(e.key) %}
 <div class="review-candidate-card">
   <div class="review-election">{{e.title}}</div>
-  <div class="review-photo">
-    {% if picked.photo_url %}
-      <img src="{{picked.photo_url}}" alt="Photo of {{picked.name}}">
-    {% else %}
-      <div class="review-no-photo">No photo</div>
-    {% endif %}
+  {% set mate = picked.get('running_mate') if e.key == 'governor' else none %}
+  <div{% if mate %} class="review-ticket-pair"{% endif %}>
+  {% for person in ([picked, mate] if mate else [picked]) %}
+    <div class="review-ticket-person">
+      <div class="review-photo">
+        {% if person.photo_url %}<img src="{{ person.photo_url }}" alt="Photo of {{ person.name }}">
+        {% else %}<div class="review-no-photo">No photo</div>{% endif %}
+      </div>
+      <div class="review-candidate-name">{{ person.name }}</div>
+      {% if not loop.first %}<small>Running mate</small>{% endif %}
+    </div>
+  {% endfor %}
   </div>
-  <div class="review-candidate-name">{{picked.name}}</div>
   <a class="btn review-edit" href="/ballot/{{loop.index0}}">Change {{e.title}} choice</a>
 </div>
 {% endfor %}
