@@ -8189,15 +8189,18 @@ def download_emergency_ballots_pdf():
      card_rows=[[_ballot_candidate_photo(candidate.get("photo_url")),candidate_text,checkbox]]
      mate=candidate.get("running_mate")
      if mate:
-      deputy_text=Paragraph("Running mate<br/>"+str(escape(mate.get("name") or "")),card_style)
-      card_rows.append([_ballot_candidate_photo(mate.get("photo_url")),deputy_text,""])
-     card=Table(card_rows,colWidths=[18*mm,30*mm,15*mm],rowHeights=[17*mm]*len(card_rows))
+      deputy_text=Paragraph(str(escape(mate.get("name") or ""))+"<br/>Running mate",card_style)
+      card_rows=[[
+       [_ballot_candidate_photo(candidate.get("photo_url")),candidate_text],
+       [_ballot_candidate_photo(mate.get("photo_url")),deputy_text],
+       checkbox,
+      ]]
+     card=Table(card_rows,colWidths=[24*mm,24*mm,15*mm] if mate else [18*mm,30*mm,15*mm],
+                rowHeights=[34*mm if mate else 17*mm])
      card_styles=[("BOX",(0,0),(-1,-1),0.8,colors.black),("INNERGRID",(0,0),(-1,-1),0.35,colors.grey),
                   ("VALIGN",(0,0),(-1,-1),"MIDDLE"),("ALIGN",(0,0),(0,-1),"CENTER"),
                   ("ALIGN",(-1,0),(-1,-1),"CENTER"),("LEFTPADDING",(0,0),(-1,-1),2),
                   ("RIGHTPADDING",(0,0),(-1,-1),2)]
-     if mate:
-      card_styles.append(("SPAN",(-1,0),(-1,-1)))
      card.setStyle(TableStyle(card_styles))
      cards.append(card)
     card_rows=[]
