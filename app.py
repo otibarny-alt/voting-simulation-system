@@ -8007,48 +8007,26 @@ def _ballot_candidate_photo(url):
  return RLImage(BytesIO(cached),width=15.5*mm,height=15.5*mm,kind="proportional")
 
 def _draw_emergency_ballot_watermark(canvas,doc):
- """Paint restrained tiled ODM security marks behind every A5 ballot."""
+ """Tile a faint ODM logo behind the content on every generated ballot page."""
  page_width,page_height=canvas._pagesize
  canvas.saveState()
  try:
-  # Give the complete ballot sheet a very light orange paper tint before any
-  # watermark, text, portrait or voting box is painted.
   canvas.setFillColor(colors.HexColor("#fff7ed"))
   canvas.rect(0,0,page_width,page_height,stroke=0,fill=1)
-  # Watermark first: candidate text, portraits and mark boxes are drawn over it.
-  # Set the colour before transparency: ReportLab colour setters can reset
-  # alpha in some versions.
-  canvas.setFillColor(colors.HexColor("#ef7d00"))
-  canvas.setStrokeColor(colors.HexColor("#ef7d00"))
-  try:
-   canvas.setFillAlpha(0.065)
-   canvas.setStrokeAlpha(0.085)
-  except Exception:
-   # Older ReportLab builds may not expose transparency. Pale colours retain
-   # legibility while keeping the watermark visible.
-   canvas.setFillColor(colors.HexColor("#f7e3cc"))
-   canvas.setStrokeColor(colors.HexColor("#f3d2ad"))
-  canvas.setLineWidth(0.65)
-  # Four columns by seven rows create a tighter, more condensed security field.
-  # The smaller seals remain deliberately pale so candidate portraits and mark
-  # boxes are visually dominant on both originals and photocopies.
-  x_positions=[18*mm+x*37*mm for x in range(max(1,int((page_width-18*mm)//(37*mm))+1))]
-  y_positions=[];watermark_y=15*mm
-  while watermark_y<=page_height-15*mm:
-   y_positions.append(watermark_y);watermark_y+=30*mm
-  for x in x_positions:
-   for y in y_positions:
-    canvas.saveState()
-    canvas.circle(x,y,10.5*mm,stroke=1,fill=0)
-    canvas.circle(x,y,9.2*mm,stroke=1,fill=0)
-    canvas.translate(x,y);canvas.rotate(30)
-    canvas.setFont("Helvetica-Bold",13)
-    canvas.drawCentredString(0,1.1*mm,"ODM")
-    canvas.setFont("Helvetica-Bold",3.2)
-    canvas.drawCentredString(0,-2.8*mm,"OFFICIAL BALLOT")
-    canvas.restoreState()
+  from reportlab.lib.utils import ImageReader
+  logo=ImageReader(os.path.join(app.root_path,"static","odm-ballot-watermark.webp"))
+  canvas.setFillAlpha(0.12)
+  size=24*mm
+  for column in range(4):
+   x=page_width*(column+0.5)/4
+   y=page_height-15*mm
+   while y>=15*mm:
+    canvas.drawImage(logo,x-size/2,y-size/2,width=size,height=size,
+                     preserveAspectRatio=True,anchor="c",mask="auto")
+    y-=30*mm
  finally:
   canvas.restoreState()
+
 
 def _emergency_ballot_sections(geo,requested):
  """Return the exact approved ballot sections shared by preview and PDF."""
