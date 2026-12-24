@@ -8004,7 +8004,7 @@ def _ballot_candidate_photo(url):
    cached=b""
   _BALLOT_PHOTO_CACHE[absolute]=cached
  if not cached:return Paragraph("PHOTO",getSampleStyleSheet()["Normal"])
- return RLImage(BytesIO(cached),width=15.5*mm,height=15.5*mm,kind="proportional")
+ return RLImage(BytesIO(cached),width=22*mm,height=26*mm,kind="proportional")
 
 def _draw_emergency_ballot_watermark(canvas,doc):
  """Tile a faint ODM logo behind the content on every generated ballot page."""
@@ -8026,6 +8026,12 @@ def _draw_emergency_ballot_watermark(canvas,doc):
     y-=30*mm
  finally:
   canvas.restoreState()
+
+
+def _paper_ballot_height_mm(candidates):
+ rows=[candidates[i:i+2] for i in range(0,len(candidates),2)]
+ ticket_rows=sum(any(candidate.get("running_mate") for candidate in row) for row in rows)
+ return max(210,116+32*len(rows)+21*ticket_rows)
 
 
 PAPER_BALLOT_TITLES = {
@@ -8060,10 +8066,8 @@ def _emergency_ballot_sections(geo,requested):
   # Do not remove the sole candidate from the voting catalogue.  This rule is
   # deliberately confined to paper-ballot generation.
   if len(candidates)>=2:
-   candidate_rows=(len(candidates)+1)//2
-   ticket_rows=sum(any(c.get("running_mate") for c in candidates[i:i+2]) for i in range(0,len(candidates),2))
    sections.append({"key":key,"title":title,"ballot_title":PAPER_BALLOT_TITLES.get(key,title.upper()),"candidates":candidates,
-                    "preview_min_height_mm":210+max(0,candidate_rows-4)*19+ticket_rows*19})
+                    "preview_min_height_mm":_paper_ballot_height_mm(candidates)})
   elif len(candidates)==1 and requested==key:
    raise ValueError(
     f"Ballot printing is not allowed for {title}: {candidates[0].get('name') or 'the approved candidate'} "
@@ -8143,10 +8147,7 @@ def download_emergency_ballots_pdf():
   for copy_number in range(1,copies+1):
    for section in sections:
     position,title=section["key"],section["title"]
-    candidate_rows=(len(section["candidates"])+1)//2
-    ticket_rows=sum(any(c.get("running_mate") for c in section["candidates"][i:i+2])
-                    for i in range(0,len(section["candidates"]),2))
-    page_height=A5[1]+(max(0,candidate_rows-4)+ticket_rows)*19*mm
+    page_height=_paper_ballot_height_mm(section["candidates"])*mm
     page_output=BytesIO()
     doc=SimpleDocTemplate(page_output,pagesize=(A5[0],page_height),leftMargin=8*mm,rightMargin=8*mm,
                           topMargin=7*mm,bottomMargin=7*mm,
@@ -8182,8 +8183,8 @@ def download_emergency_ballots_pdf():
        [_ballot_candidate_photo(mate.get("photo_url")),deputy_text],
        checkbox,
       ]]
-     card=Table(card_rows,colWidths=[24*mm,24*mm,15*mm] if mate else [18*mm,30*mm,15*mm],
-                rowHeights=[34*mm if mate else 17*mm])
+     card=Table(card_rows,colWidths=[24*mm,24*mm,15*mm],
+                minRowHeights=[43*mm if mate else 29*mm])
      card_styles=[("BOX",(0,0),(-1,-1),0.8,colors.black),("INNERGRID",(0,0),(-1,-1),0.35,colors.grey),
                   ("VALIGN",(0,0),(-1,-1),"MIDDLE"),("ALIGN",(0,0),(0,-1),"CENTER"),
                   ("ALIGN",(-1,0),(-1,-1),"CENTER"),("LEFTPADDING",(0,0),(-1,-1),2),
