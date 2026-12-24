@@ -8167,7 +8167,7 @@ def download_emergency_ballots_pdf():
                                       ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
                                       ("LEFTPADDING",(0,0),(-1,-1),3),("RIGHTPADDING",(0,0),(-1,-1),3)]))
     story.extend([Spacer(1,2*mm),detail_table,Spacer(1,3*mm),
-                  Paragraph("Place one clear mark in the box beside one choice.",name_style),Spacer(1,2*mm)])
+                  Paragraph("Place one clear mark in the box beside one choice / Weka alama ndani ya sanduku kwa uliyemchagua pekee.",name_style),Spacer(1,2*mm)])
     cards=[]
     for number,candidate in enumerate(section["candidates"],1):
      card_style=ParagraphStyle("CardName",parent=name_style,fontSize=6.6,leading=7.3,fontName="Helvetica")
