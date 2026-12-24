@@ -654,7 +654,7 @@ def apply_party_branding_to_html(response):
    "open_stream","close_stream","paper_tally","stream_report","home","next_voter",
    "start","confirm_member","cancel_member","ballot","review","cast","tallies",
   }
-  if request.endpoint not in {"membership_portal","membership_application","id_serial_lookup"} and 'id="global-main-dashboard-link"' not in html:
+  if request.endpoint not in {"membership_portal","membership_application","id_serial_lookup","voter_polling_center_lookup"} and 'id="global-main-dashboard-link"' not in html:
    main_link=""
    if request.endpoint not in terminal_screens:
     main_link=f'<a id="global-main-dashboard-link" href="{url_for("main_navigation_dashboard")}" aria-label="Back to Main Navigation" title="Return to Main Navigation Dashboard">← Back to Main Navigation</a>'
