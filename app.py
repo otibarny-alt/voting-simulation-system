@@ -8075,7 +8075,7 @@ def _emergency_ballot_sections(geo,requested):
   canvas.setLineWidth(0.65)
   canvas.rect(4*mm,4*mm,page_width-8*mm,page_height-8*mm,stroke=1,fill=0)
   canvas.setFont("Helvetica-Bold",5.8)
-  canvas.drawCentredString(page_width/2,4.9*mm,"ODM - OFFICIAL NOMINATION BALLOT - TRAINING / SIMULATION")
+  canvas.drawCentredString(page_width/2,4.9*mm,"ODM - OFFICIAL NOMINATION BALLOT")
  finally:
   canvas.restoreState()
 
