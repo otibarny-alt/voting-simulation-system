@@ -8028,6 +8028,15 @@ def _draw_emergency_ballot_watermark(canvas,doc):
   canvas.restoreState()
 
 
+PAPER_BALLOT_TITLES = {
+ "governor": "GOVERNOR / KURA YA GAVANA",
+ "senator": "SENATOR / KURA YA SENETA",
+ "woman_rep": "WOMEN REP / KURA YA MWAKILISHI YA WAMAMA",
+ "mna": "MNA / KURA YA MBUNGE",
+ "mca": "MCA / KURA YA MCA",
+}
+
+
 def _emergency_ballot_sections(geo,requested):
  """Return the exact approved ballot sections shared by preview and PDF."""
  valid={key for key,_,_ in ELECTIONS}
@@ -8053,7 +8062,7 @@ def _emergency_ballot_sections(geo,requested):
   if len(candidates)>=2:
    candidate_rows=(len(candidates)+1)//2
    ticket_rows=sum(any(c.get("running_mate") for c in candidates[i:i+2]) for i in range(0,len(candidates),2))
-   sections.append({"key":key,"title":title,"candidates":candidates,
+   sections.append({"key":key,"title":title,"ballot_title":PAPER_BALLOT_TITLES.get(key,title.upper()),"candidates":candidates,
                     "preview_min_height_mm":210+max(0,candidate_rows-4)*19+ticket_rows*19})
   elif len(candidates)==1 and requested==key:
    raise ValueError(
@@ -8144,7 +8153,7 @@ def download_emergency_ballots_pdf():
                           title="ODM Emergency Paper Ballot")
     story=[]
     if os.path.isfile(logo_path):story.append(RLImage(logo_path,width=126*mm,height=26.1*mm,kind="proportional"))
-    story.append(Paragraph(str(escape(title.upper())),title_style))
+    story.append(Paragraph(str(escape(section["ballot_title"])),title_style))
     story.append(Paragraph("TRAINING / SIMULATION ONLY - use only when authorised after electronic voting failure",small))
     station_ref=full_polling_station_code(geo.get("polling_station_code")) or re.sub(r"[^A-Za-z0-9]+","",geo["polling_station"])[:18]
     details=[[Paragraph("Election position",small),Paragraph(str(escape(title)),name_style)],
