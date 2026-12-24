@@ -46,7 +46,7 @@
   {% if candidate.preview_photo_url %}<img src="{{candidate.preview_photo_url}}" alt="">{% else %}<div>PHOTO</div>{% endif %}
   <div class="candidate-name">{{candidate.name}}</div>
 {% endif %}
-<div class="vote-box">[&nbsp;&nbsp;&nbsp;&nbsp;]</div></div>{% endfor %}</div><div class="signature">Presiding Officer stamp/signature: __________________________________</div><div class="security-footer">ODM - OFFICIAL NOMINATION BALLOT</div></article>{% if not loop.last %}<div class="page-break-label">Next PDF page</div>{% endif %}{% endfor %}
+<div class="vote-box">[&nbsp;&nbsp;&nbsp;&nbsp;]</div></div>{% endfor %}</div><div class="signature">Presiding Officer stamp/signature: __________________________________</div><div class="security-footer" data-preserve-party-text>ODM - OFFICIAL NOMINATION BALLOT</div></article>{% if not loop.last %}<div class="page-break-label">Next PDF page</div>{% endif %}{% endfor %}
  {% endif %}
 </main>
 <script>
