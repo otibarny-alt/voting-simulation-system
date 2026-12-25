@@ -1,10 +1,1 @@
-# UDA Admin Data Files starter
-
-Apply app.patch to the voting-simulation-system repository using git apply
-after checking it with git apply --check. Copy templates/ to the app root.
-Deploy that service and open /uda/admin/data-files. Sign in with the existing
-repository administrator credentials.
-
-The page shows UDA closing report counts and links to the shared register.
-Terminal reset, reopen, ballot generation and file maintenance are pending
-party isolation. Do not link the shared admin actions from this page.
+Use with the voting system app.py baseline from ODM_Polling_Centre_Lookup_Remove_Navigation.zip. Copy app.py and templates/uda_admin_data_files.html into the Render service source root. If the deployed app.py includes newer work, merge the uda_admin_data_files route from this app.py instead of replacing the full file. Commit both files and confirm the new commit is Live in Render. Open /uda/admin/data-files and verify the admin sign-in or page.

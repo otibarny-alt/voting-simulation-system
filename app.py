@@ -9060,6 +9060,21 @@ def admin_terminal_resets():
                         universal_reset_before=universal_reset_deadline(),reset_request_id=uuid.uuid4().hex)
 
 
+@app.get("/uda/admin/data-files")
+def uda_admin_data_files():
+ if not repository_admin_logged_in():
+  return redirect(url_for("repository_admin_login",next=url_for("uda_admin_data_files")))
+ counts=None
+ if DATABASE_URL:
+  try:
+   counts=repository_counts(party_code="UDA")
+  except Exception:
+   app.logger.exception("UDA closing report counts could not be loaded")
+ response=make_response(render_template("uda_admin_data_files.html",counts=counts))
+ response.headers["Cache-Control"]="private, no-store"
+ return response
+
+
 @app.route("/admin/data-files",methods=["GET","POST"])
 def admin_data_files():
  global _HIERARCHY_CACHE,_REGISTER_GEO_INDEX,_TERMINAL_ASSIGNMENTS_CACHE
