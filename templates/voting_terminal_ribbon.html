@@ -13,9 +13,7 @@
 <div class=wrap>
  <div class=card>
   <div class="odm-verification-ribbon voting-terminal-ribbon">
-   {% if party_brand is not defined or party_brand.code == 'ODM' %}
-   <img class="voting-terminal-ribbon-logo voting-terminal-ribbon-odm" src="{{ url_for('static', filename='voting_terminal_odm_logo.webp') }}" alt="Orange Democratic Movement" width="750" height="750">
-   {% endif %}
+   <img class="voting-terminal-ribbon-logo" src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
    <span>Voting Terminal</span>
    {% if party_brand is not defined or party_brand.code == 'ODM' %}
    <img class="voting-terminal-ribbon-logo voting-terminal-ribbon-necc" src="{{ url_for('static', filename='voting_terminal_necc_logo.png') }}" alt="National Elections Coordinating Committee" width="157" height="82">

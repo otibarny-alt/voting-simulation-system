@@ -3,7 +3,7 @@
 .candidate-contact{margin:6px 0;color:#263547;font-size:.9em;line-height:1.45}
 .candidate-contact a{color:#115b93;overflow-wrap:anywhere}
 </style>
-<div class=wrap><div class=card><img class="candidate-portal-banner" src="{{ party_brand.header_url or url_for('static', filename='odm_orange_voting_banner.png') }}" alt="{{ party_brand.abbreviation }} 2027 Party Primaries Voting System"><nav class="portal-card-nav"><a href=/logout>Logout</a></nav><div class=headrow><div><h2>{{ active_party_code }} Registered Candidates</h2><p class="muted admin-role-note">Only {{ active_party_code }} applications are displayed. Administrators review applications and record an Accept or Reject decision.</p></div></div>
+<div class=wrap><div class=card><img class="candidate-portal-banner" src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain"><nav class="portal-card-nav"><a href=/logout>Logout</a></nav><div class=headrow><div><h2>{{ active_party_code }} Registered Candidates</h2><p class="muted admin-role-note">Only {{ active_party_code }} applications are displayed. Administrators review applications and record an Accept or Reject decision.</p></div></div>
 <p><a class="btn" href="{{ url_for('authorized_candidate_agents') }}">Authorized Candidate Agents</a></p>
 {% if message %}<div class=success>{{message}}</div>{% endif %}
 {% if error %}<div class=error>{{error}}</div>{% endif %}

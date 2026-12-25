@@ -11,7 +11,7 @@
 <body>
 <main class="lookup-wrap">
  <section class="lookup-card">
-  <img class="odm-logo" src="{{ url_for('voter_lookup_banner_v23_212',release='v23_214') }}" alt="ODM Voters Verification System">
+  <img class="odm-logo" src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
   <h1>ID to Serial Number Lookup</h1>
   {% if not lookup_terminal %}
   <p>Sign in with the dedicated Serial Lookup ID and password assigned to this polling station.</p>
@@ -38,63 +38,15 @@
    <button type="submit">Find Serial Number</button>
   </form>
   {% endif %}
-  <div id="lookupFeedback" aria-live="polite" aria-atomic="true">
   {% if serial_no %}<div class="serial-result">
    <div class="result-row"><small>Serial Number</small><strong>{{ serial_no }}</strong></div>
    <div class="result-row"><small>Voter's Name</small><strong>{{ full_name or 'Not recorded' }}</strong></div>
    <div class="result-row"><small>Polling Station</small><strong>{{ (polling_station or 'Not recorded')|replace('_',' ')|title }}</strong></div>
   </div>{% endif %}
   {% if error %}<div class="lookup-error">{{ error }}</div>{% endif %}
-  </div>
   <div class="privacy-note">This standalone page is restricted to the signed-in polling station and does not provide access to system administration.</div>
  </section>
 </main>
-<script>
-(function () {
- const card = document.querySelector(".lookup-card");
- const feedback = document.getElementById("lookupFeedback");
-
- card.addEventListener("submit", async function (event) {
-  event.preventDefault();
-  const form = event.target;
-  const button = form.querySelector('button[type="submit"]');
-  if (button.disabled) return;
-
-  const submittedFields = new FormData(form);
-  button.disabled = true;
-  feedback.textContent = "Please wait…";
-  try {
-   const response = await fetch(form.action, {
-    method: "POST",
-    body: submittedFields,
-    credentials: "same-origin",
-    cache: "no-store"
-   });
-   if (!response.ok) throw new Error("Lookup request failed");
-   if (response.redirected) {
-    window.location.replace("{{ url_for('id_serial_lookup') }}");
-    return;
-   }
-
-   const page = new DOMParser().parseFromString(await response.text(), "text/html");
-   const updatedFeedback = page.getElementById("lookupFeedback");
-   if (!updatedFeedback) throw new Error("Lookup response missing");
-   if (Boolean(page.getElementById("national_id")) !== Boolean(form.elements.national_id)) {
-    window.location.replace("{{ url_for('id_serial_lookup') }}");
-    return;
-   }
-   feedback.replaceChildren(...updatedFeedback.childNodes);
-  } catch {
-   const message = document.createElement("div");
-   message.className = "lookup-error";
-   message.textContent = "We couldn’t connect to the lookup service. Please try again in a moment.";
-   feedback.replaceChildren(message);
-  } finally {
-   button.disabled = false;
-  }
- });
-})();
-</script>
 {% if lookup_terminal %}<script>
 (function(){
  const status=document.getElementById("connectionStatus");

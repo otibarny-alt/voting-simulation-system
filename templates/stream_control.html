@@ -1,19 +1,17 @@
-<!doctype html><link rel=stylesheet href="/static/style.css?v=stream-control-ribbon-1"><script src="/static/terminal_lease.js" defer></script><meta name=viewport content="width=device-width,initial-scale=1">
+<!doctype html><link rel=stylesheet href=/static/style.css><script src="/static/terminal_lease.js" defer></script><meta name=viewport content="width=device-width,initial-scale=1">
 {% set station_method=(agent_access or {}).get('voting_method') %}
 <header><b>Voting Stream Control</b>{% if station_method=='electronic' %}<a href="/">Training ballot</a>{% endif %}</header><div class=demo>TRAINING / SIMULATION ONLY</div>
 <div class=wrap>
-<div class="card">
-<div class="pre-opening-ribbon voting-terminal-ribbon">
- {% if party_brand is not defined or party_brand.code == 'ODM' %}
- <img class="voting-terminal-ribbon-logo" src="{{ url_for('static', filename='voting_terminal_odm_logo.webp') }}" alt="Orange Democratic Movement" width="750" height="750">
- {% endif %}
- <span>Voting Terminal</span>
- {% if party_brand is not defined or party_brand.code == 'ODM' %}
- <img class="voting-terminal-ribbon-logo" src="{{ url_for('static', filename='voting_terminal_necc_logo.png') }}" alt="National Elections Coordinating Committee" width="157" height="82">
- {% endif %}
+<div class="odm-screen-header project-screen-brand">
+ <img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" class="odm-screen-header-image" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
 </div>
-<h2>{{ 'Voting Control' if post_reset_new_stream_locked else 'Pre-Opening Control' }}</h2>
+<div class=card>
 {% if station_method %}<p><strong>{{ 'PAPER VOTING ONLY' if station_method=='paper' else 'ELECTRONIC VOTING ONLY' }}</strong></p>{% endif %}
+{% if post_reset_new_stream_locked %}
+<div class="pre-opening-ribbon">Voting Control</div>
+{% else %}
+<div class="pre-opening-ribbon">Pre-Opening Control</div>
+{% endif %}
 {% if terminal_lock %}
 <div class="terminal-lock-banner">
 {% if reset_required %}

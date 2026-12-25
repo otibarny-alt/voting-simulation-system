@@ -1,7 +1,7 @@
 <!doctype html><link rel=stylesheet href=/static/style.css><meta name=viewport content="width=device-width,initial-scale=1">
 <div class=report-page>
 <div class="odm-screen-header project-screen-brand">
- <img src="/static/odm_screen_header.png" alt="Orange Democratic Movement" class="odm-screen-header-image">
+ <img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" class="odm-screen-header-image" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
 </div>
 <div class="no-print opening-report-actions">
  <button type="button" onclick="window.print()">Print A4 Report</button>
@@ -12,7 +12,7 @@
  {% endif %}
 </div>
 {% if report_header_image_url %}
-<div class="print-report-header"><img src="{{report_header_image_url}}" alt="Report Header"></div>
+<div class="print-report-header"><img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain"></div>
 {% endif %}
 <h1>Voting Stream Opening Report</h1><p><b>TRAINING / SIMULATION ONLY</b></p>
 <table>

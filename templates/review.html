@@ -1,15 +1,10 @@
-{% from 'voting_ribbon.html' import voting_ribbon %}
-<!doctype html><link rel=stylesheet href="/static/style.css?v=ballot-ribbon-2"><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
-<style>
-.review-ticket-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;width:100%;margin-bottom:10px}
-.review-ticket-pair .review-ticket-person{min-width:0;text-align:center}
-.review-candidate-card .review-ticket-pair .review-photo{width:100%;max-width:160px;height:auto;aspect-ratio:4/5;margin-inline:auto}
-.review-ticket-pair .review-photo img{width:100%;height:100%;object-fit:cover}
-.review-candidate-card .review-ticket-pair .review-candidate-name{font-size:clamp(.85rem,1.6vw,1.05rem);overflow-wrap:anywhere}
-</style>
+<!doctype html><link rel=stylesheet href=/static/style.css><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
 <header><b>Review your nomination choices</b></header><div class=demo>TRAINING / SIMULATION ONLY.</div>
 <div class=wrap>
-<div class=card>{{ voting_ribbon('Review Your Selections / Thibitisha Chaguo Zako', 'pre-opening-ribbon', party_brand is not defined or party_brand.code == 'ODM') }}
+<div class="odm-screen-header project-screen-brand">
+ <img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" class="odm-screen-header-image" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
+</div>
+<div class=card><h2>Review</h2>
 {% if error %}<div class="error"><b>{{ error }}</b></div>{% endif %}
 <div class="voter-confirm">
   <div class="muted">Voter ID making these selections</div>
@@ -17,32 +12,27 @@
   <div class="muted">Please confirm this is your ID before saving the simulated ballot.</div>
 </div>
 
-<div class="review-help"><b>Confirm each category using the candidate photograph and name.<br><span lang="sw">Thibitisha chaguo lako katika kila nafasi kwa kutumia picha na jina la mgombeaji.</span></b></div>
+<div class="review-help"><b>Confirm each category using the candidate photograph and name.</b></div>
 
 <div class="review-candidate-grid">
 {% for e in elections %}
 {% set picked=choices.get(e.key) %}
 <div class="review-candidate-card">
   <div class="review-election">{{e.title}}</div>
-  {% set mate = picked.get('running_mate') if e.key == 'governor' else none %}
-  <div{% if mate %} class="review-ticket-pair"{% endif %}>
-  {% for person in ([picked, mate] if mate else [picked]) %}
-    <div class="review-ticket-person">
-      <div class="review-photo">
-        {% if person.photo_url %}<img src="{{ person.photo_url }}" alt="Photo of {{ person.name }}">
-        {% else %}<div class="review-no-photo">No photo</div>{% endif %}
-      </div>
-      <div class="review-candidate-name">{{ person.name }}</div>
-      {% if not loop.first %}<small>Running mate</small>{% endif %}
-    </div>
-  {% endfor %}
+  <div class="review-photo">
+    {% if picked.photo_url %}
+      <img src="{{picked.photo_url}}" alt="Photo of {{picked.name}}">
+    {% else %}
+      <div class="review-no-photo">No photo</div>
+    {% endif %}
   </div>
+  <div class="review-candidate-name">{{picked.name}}</div>
   <a class="btn review-edit" href="/ballot/{{loop.index0}}">Change {{e.title}} choice</a>
 </div>
 {% endfor %}
 </div>
 
-<div class="final-save-note">FINAL STEP: Check your choices above, then press the button below to save this voter's completed simulated ballot.<br><span lang="sw">HATUA YA MWISHO: Hakiki chaguo zako hapo juu, kisha bonyeza kitufe kilicho hapa chini ili kuhifadhi kura yako ya majaribio.</span></div>
+<div class="final-save-note">FINAL STEP: Check your choices above, then press the button below to save this voter's completed simulated ballot.</div>
 <form method=post action=/cast>
   <div class="actions final-save-actions">
     <button class="final-save-button" type=submit>SAVE SIMULATED BALLOT SET</button>

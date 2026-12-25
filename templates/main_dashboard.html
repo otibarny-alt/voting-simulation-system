@@ -97,7 +97,7 @@
  <header class="nav-hero">{% if party_brand.code == 'UDA' %}
   <img class="candidate-portal-banner" src="{{ party_brand.header_url or url_for('static',filename='brand_uda_header.png') }}" alt="UDA 2027 Primaries Voting System">
  {% else %}
-  <img src="{{ url_for('static',filename='odm_navigation_header.png') }}" alt="Orange Democratic Movement and National Elections Coordinating Committee">
+  <img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
   <p class="nav-election">2027 ODM Primaries Voting System</p>
  {% endif %}<h1>Main Navigation Dashboard</h1><p>Select a section, then choose the service to open.</p></header>
  <p class="nav-download-row"><a class="nav-download" href="{{ url_for('download_android_app') }}">Download ODM Android App</a></p>

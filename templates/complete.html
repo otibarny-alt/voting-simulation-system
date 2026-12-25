@@ -1,12 +1,14 @@
-{% from 'voting_ribbon.html' import voting_ribbon %}
-<!doctype html><link rel=stylesheet href="/static/style.css?v=ballot-ribbon-2"><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'><header><b>Training ballot complete</b>{% if stream_row and stream_row["closed_at"] %}
+<!doctype html><link rel=stylesheet href=/static/style.css><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'><header><b>Training ballot complete</b>{% if stream_row and stream_row["closed_at"] %}
 <a href=/tallies>View Closing Tallies</a>
 {% elif terminal_lock %}
 <a href="{{ url_for('stream_control',poll_station=terminal_lock.poll_station,stream=terminal_lock.stream) }}">Close Voting Stream</a>
 {% else %}
 <span class="header-tally-locked">Stream controls temporarily unavailable</span>
 {% endif %}</header><div class=demo>TRAINING / SIMULATION ONLY — no official vote was cast.</div><div class=wrap>
-<div class=card>{{ voting_ribbon('Ballot Submitted', 'pre-opening-ribbon', party_brand is not defined or party_brand.code == 'ODM') }}<p>{{geo.poll_station}} · {{geo.stream}}</p>
+<div class="odm-screen-header project-screen-brand">
+ <img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" class="odm-screen-header-image" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
+</div>
+<div class=card><h2>Five nomination selections saved</h2><p>{{geo.poll_station}} · {{geo.stream}}</p>
  <div class="complete-next-voter-row">
   <a id="complete-next-voter" class="complete-next-voter-btn" href="{{ url_for('next_voter') }}">Next Voter</a>
   {% if stream_row and stream_row["closed_at"] %}<a class="complete-next-voter-btn" href="{{ url_for('tallies') }}">View Closing Tallies</a>{% endif %}

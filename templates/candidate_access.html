@@ -2,7 +2,7 @@
 {% set agent_sign_in = request.args.get('next') == 'agents' %}
 <title>{{ 'Candidate Agents Sign-In' if agent_sign_in else 'Candidate Application Access' }}</title>
 <div class=wrap><div class="card narrow">
-<img class="candidate-portal-banner" src="{{ party_brand.header_url or url_for('static', filename='odm_orange_voting_banner.png') }}" alt="{{ party_brand.abbreviation }} 2027 Party Primaries Voting System">
+<img class="candidate-portal-banner" src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
 <nav class="portal-card-nav"><a href="{{url_for('main_navigation_dashboard')}}">Main Dashboard</a>{% if not agent_sign_in %}<a href="{{url_for('candidate_register')}}">New Candidate Registration</a>{% endif %}</nav>
 {% if agent_sign_in %}
 <h1>Candidate Agents Sign-In</h1>

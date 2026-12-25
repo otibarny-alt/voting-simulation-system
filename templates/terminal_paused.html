@@ -11,12 +11,8 @@
 <body>
 <main class="pause-wrap">
  <section class="pause-card" role="alert">
-  <img class="pause-logo" src="{{ url_for('static',filename='odm_screen_header.png') }}" alt="Orange Democratic Movement">
+  <img class="pause-logo" src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
   <span class="pause-badge">Voting temporarily paused</span>
-  {% if reconnecting %}
-  <h1>Reconnecting the Voting Terminal</h1>
-  <p class="pause-message">Your terminal pairing is saved. Voting will resume when the connection is restored and both terminals are available.</p>
-  {% else %}
   <h1>Entrance Terminal Logged Out</h1>
   <div class="pause-message">{{ message or 'The Entrance Verification Terminal for this station is logged out. Please log it back in to allow voting to continue.' }}</div>
   <ol class="pause-steps">
@@ -24,9 +20,8 @@
    <li>Keep the Entrance Verification page open.</li>
    <li>Return here and select <b>Check Again</b>. Voting will then continue.</li>
   </ol>
-  {% endif %}
   <a class="retry-btn" id="retryButton" href="{{ url_for('home') }}">Check Again</a>
-  <div class="retry-status" id="retryStatus">{{ "Waiting for the connection…" if reconnecting else "Waiting for the Entrance Verification Terminal…" }}</div>
+  <div class="retry-status" id="retryStatus">Waiting for the Entrance Verification Terminal…</div>
   <div class="simulation-note">TRAINING / SIMULATION ONLY — no vote has been lost.</div>
  </section>
 </main>
@@ -41,9 +36,7 @@
    status.textContent=data.paused?'Waiting for the Entrance Verification Terminal…':'Unable to check yet. Select Check Again.';
   }catch(error){status.textContent='Connection check unavailable. Select Check Again.';}
  }
- window.addEventListener("online",checkEntrance);
  window.setInterval(checkEntrance,8000);
- checkEntrance();
 })();
 </script>
 </body>

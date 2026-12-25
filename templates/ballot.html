@@ -1,49 +1,31 @@
-{% from 'voting_ribbon.html' import voting_ribbon %}
-<!doctype html><link rel=stylesheet href="/static/style.css?v=ballot-ribbon-2"><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
-<style>
-.candidate-profile-card .ballot-ticket-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%}
-.ballot-ticket-pair .ballot-ticket-person{min-width:0;text-align:center}
-.candidate-profile-card .ballot-ticket-pair .candidate-photo-wrap{width:100%;max-width:160px;height:auto;aspect-ratio:4/5;margin-inline:auto}
-.candidate-profile-card .ballot-ticket-pair .candidate-photo-wrap img{width:100%;height:100%;object-fit:cover}
-.candidate-profile-card .ballot-ticket-pair .candidate-name{font-size:clamp(.85rem,1.6vw,1.05rem);overflow-wrap:anywhere}
-</style>
+<!doctype html><link rel=stylesheet href=/static/style.css><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
 <body class="voting-terminal-screen"><header><b>{{e.title}} — Training Ballot</b><span>Ballot {{step+1}} of {{total}}</span></header>
 <div class=demo>TRAINING / SIMULATION ONLY — not an official ballot.</div>
 <div class=wrap>
+<div class="odm-screen-header project-screen-brand">
+ <img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" class="odm-screen-header-image" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
+</div>
 <div class=card>
 {% set vote_titles = {
-  'governor': 'Governor Vote / Kura ya Gavana',
-  'senator': 'Senator Vote / Kura ya Seneta',
-  'woman_rep': 'Women Rep Vote / Kura ya Mwakilishi ya Wanawake',
-  'mna': 'MP Vote / Kura ya Mbunge',
-  'mca': 'MCA Vote / Kura ya MCA'
+  'governor': 'Governor Vote',
+  'senator': 'Senator Vote',
+  'woman_rep': 'Women Rep Vote',
+  'mna': 'MP Vote',
+  'mca': 'MCA Vote'
 } %}
-{{ voting_ribbon(vote_titles.get(e.key, e.title ~ ' Vote'), 'ballot-vote-title ballot-vote-title-' ~ e.key, party_brand is not defined or party_brand.code == 'ODM') }}
+<h2 class="ballot-vote-title ballot-vote-title-{{e.key}}">{{ vote_titles.get(e.key, e.title ~ ' Vote') }}</h2>
 {% if error %}<div class=vote-error>{{error}}</div>{% endif %}
-<div id=selection_status class=muted aria-live=polite>Select one candidate to continue / Chagua Mgombeaji mmoja na uendelee</div>
+<div id=selection_status class=muted aria-live=polite>Select one candidate to continue.</div>
 <form method=post id="ballotForm">
 <div class="candidate-grid">
 {% for c in e.candidates %}
 <div class="candidate-profile-card">
  <input id="c{{loop.index}}" type=radio name=candidate required value="{{c.candidate_id}}" {% if selected==c.candidate_id %}checked{% endif %}>
  <label for="c{{loop.index}}">
-  <div{% if c.running_mate %} class="ballot-ticket-pair"{% endif %}>
-   <div class="ballot-ticket-person">
-    <div class="candidate-photo-wrap">
-     {% if c.photo_url %}<img src="{{c.photo_url}}" alt="{{c.name}}">{% else %}<div class="candidate-no-photo">No photo</div>{% endif %}
-    </div>
-    <div class="candidate-name">{{c.name}}</div>
-   </div>
-   {% if c.running_mate %}
-   <div class="ballot-ticket-person">
-    <div class="candidate-photo-wrap">
-     {% if c.running_mate.photo_url %}<img src="{{c.running_mate.photo_url}}" alt="{{c.running_mate.name}}">{% else %}<div class="candidate-no-photo">No photo</div>{% endif %}
-    </div>
-    <div class="candidate-name">{{c.running_mate.name}}</div>
-    <small>Running mate</small>
-   </div>
-   {% endif %}
+  <div class="candidate-photo-wrap">
+   {% if c.photo_url %}<img src="{{c.photo_url}}" alt="{{c.name}}">{% else %}<div class="candidate-no-photo">No photo</div>{% endif %}
   </div>
+  <div class="candidate-name">{{c.name}}</div>
  </label>
 </div>
 {% endfor %}
@@ -71,7 +53,7 @@ function updateSelection(){
    const card=r.closest('.candidate-profile-card');
    const name=card?card.querySelector('.candidate-name'):null;
    status.textContent=(name?name.textContent:'Candidate')+' selected.';
- }else status.textContent='Select one candidate to continue / Chagua Mgombeaji mmoja na uendelee';
+ }else status.textContent='Select one candidate to continue.';
 }
 radios.forEach(r=>r.addEventListener('change',updateSelection));
 updateSelection();

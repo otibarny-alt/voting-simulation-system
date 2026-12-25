@@ -3,7 +3,7 @@
 <div class=demo>TRAINING / SIMULATION ONLY — these are demo counts.</div>
 <div class=wrap>
 <div class="odm-screen-header project-screen-brand">
- <img src="/static/odm_screen_header.png" alt="Orange Democratic Movement" class="odm-screen-header-image">
+ <img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" class="odm-screen-header-image" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
 </div>
 
 <div id="repository-sync" data-closed-at="{{ report_closed_at }}" class="card" style="border:2px solid #ef7d00">
@@ -25,7 +25,7 @@
 {% for s in sections %}
 <div class="card tally-section" id="tally-{{s.key}}">
 {% if report_header_image_url %}
-<div class="print-report-header"><img src="{{report_header_image_url}}" alt="Report Header"></div>
+<div class="print-report-header"><img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain"></div>
 {% endif %}
 <div class="tally-heading">
  <h2>{{s.title}}</h2>
@@ -70,12 +70,11 @@
 <div class=participation>
 <h3>Voter Participation Summary</h3>
 <div class=summary-grid>
-<div class="summary-box"><span>Valid Electronic Votes</span><strong>{{s.electronic_votes_cast}}</strong></div>
-<div class="summary-box"><span>Valid Paper Votes</span><strong>{{s.paper_votes_cast}}</strong></div>
-<div class="summary-box"><span>Total Valid Votes</span><strong>{{s.total_votes_cast}}</strong></div>
+<div class="summary-box"><span>Electronic Ballots Cast</span><strong>{{s.electronic_votes_cast}}</strong></div>
+<div class="summary-box"><span>Paper Ballots Cast</span><strong>{{s.paper_votes_cast}}</strong></div>
+<div class="summary-box"><span>Total Ballots Cast</span><strong>{{s.total_votes_cast}}</strong></div>
 <div class="summary-box"><span>Registered Voters — Polling Station</span><strong>{{s.stream_registered_total}}</strong></div>
-<div class="summary-box"><span>Total Participants</span><strong>{{s.total_participation}}</strong></div>
-{% if s.issued_without_counted_vote is not none %}<div class="summary-box"><span>Issued Without a Counted Vote</span><strong>{{s.issued_without_counted_vote}}</strong></div>{% endif %}
+<div class="summary-box"><span>Category Participation</span><strong>{{s.total_participation}}</strong></div>
 </div>
 <h4>Candidate Votes Per Stream</h4>
 <table><tr><th>Stream</th><th>Candidate Votes</th><th>Registered Voters</th></tr>

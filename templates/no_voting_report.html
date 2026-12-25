@@ -21,7 +21,7 @@
 <header><b>Simulated Tally Dashboard</b><a href="/">Training Ballot</a></header>
 <div class="simulation-banner">TRAINING / SIMULATION ONLY</div>
 <div class="no-vote-wrap">
- {% if report_header_image_url %}<div class="screen-report-header"><img src="{{ report_header_image_url }}" alt="ODM Report Header"></div>{% endif %}
+ {% if report_header_image_url %}<div class="screen-report-header"><img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain"></div>{% endif %}
  <div class="no-vote-card">
   <div class="no-vote-title">No Voting Has Taken Place</div>
   <p class="no-vote-text">No completed simulated voter session was recorded for this polling-station stream. Therefore no tally, general report, printable report, emailed report or repository PDF can be generated.</p>
