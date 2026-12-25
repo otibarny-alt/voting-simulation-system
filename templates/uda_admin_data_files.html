@@ -10,6 +10,10 @@ main{max-width:58rem;margin:auto;padding:clamp(1rem,5vw,3rem)}
 header,section{padding:1.25rem;border-radius:.7rem;margin-bottom:1rem}
 header{background:#16482e;color:white;border-bottom:.35rem solid #f7cc43}
 header a{color:white}
+#global-main-dashboard-link{display:none!important}
+header{display:flex;align-items:center;gap:clamp(.75rem,3vw,1.5rem)}
+.uda-logo{display:block;flex:none;width:clamp(3rem,10vw,4.5rem);height:auto;background:white;padding:.35rem;border-radius:.45rem}
+.header-text{min-width:0}
 section{background:white;border:1px solid #ccdacb}
 h1,h2{margin:.3rem 0 .65rem}
 li{padding:.25rem 0}
@@ -18,7 +22,13 @@ a{color:#16482e}
 </head>
 <body>
 <main>
-<header><a href="https://uda-nominations.onrender.com/">UDA Main Navigation</a><h1>UDA Admin Data Files</h1></header>
+<header>
+<img class="uda-logo" src="{{ url_for('static', filename='uda-logo.webp') }}" alt="United Democratic Alliance">
+<div class="header-text">
+<a href="https://uda-nominations.onrender.com/">UDA Main Navigation</a>
+<h1>UDA Admin Data Files</h1>
+</div>
+</header>
 <section>
 <h2>Shared Voters Register</h2>
 <a href="{{ url_for('admin_voters_register') }}">Open Voters Register</a>
