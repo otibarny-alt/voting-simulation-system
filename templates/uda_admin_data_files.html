@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UDA Admin Data Files</title>
+<style>
+body{margin:0;background:#f5f7ed;color:#153426;font:1rem/1.5 system-ui,sans-serif}
+main{max-width:58rem;margin:auto;padding:clamp(1rem,5vw,3rem)}
+header,section{padding:1.25rem;border-radius:.7rem;margin-bottom:1rem}
+header{background:#16482e;color:white;border-bottom:.35rem solid #f7cc43}
+header a{color:white}
+section{background:white;border:1px solid #ccdacb}
+h1,h2{margin:.3rem 0 .65rem}
+li{padding:.25rem 0}
+a{color:#16482e}
+</style>
+</head>
+<body>
+<main>
+<header><a href="https://uda-nominations.onrender.com/">UDA Main Navigation</a><h1>UDA Admin Data Files</h1></header>
+<section>
+<h2>Shared Voters Register</h2>
+<a href="{{ url_for('admin_voters_register') }}">Open Voters Register</a>
+</section>
+<section>
+<h2>UDA Closing Reports</h2>
+{% if counts is none %}
+<p>Report counts are currently unavailable.</p>
+{% else %}
+<ul>
+{% for key,label in [('governor','Governor'),('senator','Senator'),('woman_rep','Women Representative'),('mna','MNA'),('mca','MCA')] %}
+<li>{{ label }} · {{ counts.get(key, 0) }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+</section>
+</main>
+</body>
+</html>
