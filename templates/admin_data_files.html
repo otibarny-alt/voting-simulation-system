@@ -13,6 +13,11 @@
  .phone-progress{margin:16px 0}.phone-progress-track{height:24px;background:#e5e7eb;border:1px solid #aab0b8;border-radius:999px;overflow:hidden}.phone-progress-fill{height:100%;width:0;background:#ef7d00;transition:width .45s ease}.phone-progress-fill.complete{background:#218838}.phone-progress-fill.failed{background:#b00020}.phone-progress-label{display:flex;justify-content:space-between;gap:10px;margin-top:7px;font-weight:800}.phone-progress-message{margin-top:7px;color:#454b55}
  </style>
  <link rel="stylesheet" href="{{ url_for('static',filename='admin_data_files.css') }}">
+ <style>
+ .admin-files-odm-heading{display:flex;align-items:center;gap:clamp(12px,2vw,24px);min-width:0}
+ .admin-files-odm-heading>div{min-width:0}
+ .admin-files-odm-logo{display:block;flex:none;width:clamp(56px,9vw,88px);height:auto;background:#fff;border-radius:10px;object-fit:contain}
+ </style>
 </head>
 <body class="admin-files-page">
 <header class="admin-files-header">
@@ -30,8 +35,11 @@
  {% if error %}<div class="data-message data-error top-message-ribbon" role="alert">{{ error }}</div>{% endif %}
  {% endif %}
  <div class="admin-files-hero">
-  <div><h1>Admin Data Files</h1>
-  <p>Manage polling stations, voter records, reports and source files.</p></div>
+  <div class="admin-files-odm-heading">
+   <img class="admin-files-odm-logo" src="{{ url_for('static', filename='admin-files-party-logo.webp') }}" alt="Orange Democratic Movement" width="88" height="88">
+   <div><h1>Admin Data Files</h1>
+   <p>Manage polling stations, voter records, reports and source files.</p></div>
+  </div>
   <a class="verification-admin-link usage-link" href="{{ url_for('admin_system_usage') }}">System Usage <span aria-hidden="true">↗</span></a>
  </div>
  <nav class="admin-files-jumps" aria-label="Jump to section">
