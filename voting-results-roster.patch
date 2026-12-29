@@ -1,0 +1,58 @@
+diff --git a/app.py b/app.py
+index 2473046..291fbf7 100644
+--- a/app.py
++++ b/app.py
+@@ -5225,6 +5225,36 @@ def dashboard_vote_methods(payload):
+  return payload
+ 
+ 
++_DASHBOARD_ROSTERS={}
++
++
++def dashboard_ballot_roster(party_code,election):
++ if not CANDIDATE_PORTAL_BASE_URL or not CANDIDATE_ELIGIBILITY_TOKEN or not election:
++  return []
++ key=("dashboard-roster",party_code,election)
++ with _candidate_catalog_key_lock(key):
++  expires,rows=_DASHBOARD_ROSTERS.get(key,(0,[]))
++  if time.monotonic()<expires:
++   return rows
++  try:
++   response=requests.get(f"{CANDIDATE_PORTAL_BASE_URL}/api/internal/dashboard-candidates",
++    params={"party_code":party_code,"position":election},
++    headers={"Authorization":"Bearer "+CANDIDATE_ELIGIBILITY_TOKEN},timeout=(3,6))
++   response.raise_for_status()
++   data=response.json()
++   if (data.get("party_code")!=party_code or data.get("position")!=election
++       or not isinstance(data.get("results"),list)
++       or any(not isinstance(row,dict) for row in data["results"])):
++    raise ValueError("Invalid dashboard candidate roster.")
++   rows=data["results"]
++  except (requests.RequestException,ValueError,AttributeError) as exc:
++   app.logger.warning("Dashboard roster unavailable for %s %s: %s",party_code,election,exc)
++   _DASHBOARD_ROSTERS[key]=(time.monotonic()+30,rows)
++  else:
++   _DASHBOARD_ROSTERS[key]=(time.monotonic()+120,rows)
++  return rows
++
++
+ def party_scoped_dashboard_payload(payload,party_code):
+  """Return one party's results without mixing the other party's candidates.
+ 
+@@ -5236,6 +5266,16 @@ def party_scoped_dashboard_payload(payload,party_code):
+  result["party_code"]=party_code
+  result["candidates"]=[c for c in (result.get("candidates") or [])
+   if party_candidate_id_matches(c.get("candidate_id"),party_code)]
++ candidates={str(c["candidate_id"]).strip():c for c in result["candidates"]}
++ for row in dashboard_ballot_roster(party_code,result.get("election")):
++  cid=str(row.get("candidate_id") or "").strip()
++  if not party_candidate_id_matches(cid,party_code):
++   continue
++  candidate=candidates.setdefault(cid,{"candidate_id":cid,"votes":0,"photo_url":None})
++  candidate["name"]=row.get("full_name") or candidate.get("name") or cid
++  for field in ("county","constituency","ward"):
++   candidate[field]=row.get(field) or candidate.get(field) or ""
++ result["candidates"]=sorted(candidates.values(),key=lambda c:(-int(c.get("votes") or 0),c["name"].lower(),c["candidate_id"]))
+  scoped_streams=[]
+  for original in result.get("streams") or []:
+   item=copy.deepcopy(original);original_votes=dict(item.get("candidate_votes") or {})
