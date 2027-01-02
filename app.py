@@ -221,9 +221,7 @@ PARTY_BRANDS={
   "header_file":"brand_uda_header.png","asset_version":"fd4ae5a0-v246"
  }
 }
-_PARTY_BRAND_CACHE={"loaded_at":0.0,"value":dict(PARTY_BRANDS["ODM"])}
-_PARTY_BRAND_LOCK=threading.Lock()
-_PARTY_BRAND_REFRESH_LOCK=threading.Lock()
+
 
 def voting_terminal_access_serializer():
  return URLSafeTimedSerializer(app.secret_key,salt="voting-terminal-access-backup-v1")
@@ -299,18 +297,18 @@ def pulse_terminal_lease(action="active"):
   response=requests.post(
    f"{VOTER_VERIFICATION_BASE_URL}/api/terminal-session/pulse",
    json={"terminal_id":terminal_id,"session_token":terminal_token,"action":action},
-   headers={"X-Terminal-Bridge-Secret":AGENT_SSO_SECRET},timeout=(3,5)
+   headers={"X-Terminal-Bridge-Secret":AGENT_SSO_SECRET},timeout=(3,5),allow_redirects=False
   )
-  if response.status_code==200:
-   session.pop("terminal_pause_reason",None)
-   session.pop("terminal_pause_message",None)
-   return True
   try:
    result=response.json()
   except (ValueError,TypeError):
    result={}
   if not isinstance(result,dict):
    result={}
+  if response.status_code==200 and result.get("ok") is True:
+   session.pop("terminal_pause_reason",None)
+   session.pop("terminal_pause_message",None)
+   return True
   error_message=str(result.get("error") or "").strip()
   if action=="release":
    return None
@@ -366,7 +364,8 @@ def agent_access_required(fn):
     return redirect(f"{VOTER_VERIFICATION_BASE_URL}/login?mode=voting")
    return render_template("terminal_access_lost.html",
                           voter_verification_base_url=VOTER_VERIFICATION_BASE_URL),403
-  if (session.get("terminal_pause_reason")=="entrance_terminal_offline" or
+  fresh_verifier_required=fn.__name__ in {"open_stream","start","confirm_member","cast"}
+  if (fresh_verifier_required or session.get("terminal_pause_reason")=="entrance_terminal_offline" or
       time.time()-float(session.get("terminal_lease_checked_at") or 0)>=60):
    lease_ok=pulse_terminal_lease("active")
    if lease_ok is False:
@@ -417,57 +416,13 @@ def repository_admin_logged_in():
  return bool(session.get("repository_admin"))
 
 
-def init_party_branding_db():
- if not DATABASE_URL:return
- with psycopg.connect(pg_url(),connect_timeout=5,options="-c statement_timeout=10000") as conn:
-  with conn.cursor() as cur:
-   cur.execute("""CREATE TABLE IF NOT EXISTS app_party_branding(
-    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK(singleton),
-    party_code TEXT NOT NULL,updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
-   cur.execute("""INSERT INTO app_party_branding(singleton,party_code)
-    VALUES(TRUE,'ODM') ON CONFLICT(singleton) DO NOTHING""")
-
-
 def active_party_brand(force=False):
- now=time.time()
- if not force and now-float(_PARTY_BRAND_CACHE.get("loaded_at") or 0)<10:
-  return dict(_PARTY_BRAND_CACHE["value"])
- with _PARTY_BRAND_LOCK:
-  now=time.time()
-  if not force and now-float(_PARTY_BRAND_CACHE.get("loaded_at") or 0)<10:
-   return dict(_PARTY_BRAND_CACHE["value"])
-  code="ODM"
-  if DATABASE_URL:
-   try:
-    with psycopg.connect(pg_url(),row_factory=dict_row,connect_timeout=3,
-                         options="-c statement_timeout=3000") as conn:
-     row=conn.execute("SELECT party_code FROM app_party_branding WHERE singleton=TRUE").fetchone()
-     if row:code=str(row.get("party_code") or "ODM").upper()
-   except psycopg.errors.UndefinedTable:
-    pass  # The default party applies until branding is configured.
-   except Exception:
-    app.logger.exception("Unable to load shared party branding; using last known setting")
-    code=str((_PARTY_BRAND_CACHE.get("value") or {}).get("code") or "ODM")
-  value=dict(PARTY_BRANDS.get(code,PARTY_BRANDS["ODM"]))
-  _PARTY_BRAND_CACHE.update(loaded_at=time.time(),value=value)
-  return dict(value)
+ """This deployment serves ODM. Shared branding settings cannot change its party."""
+ return dict(PARTY_BRANDS["ODM"])
 
 
 def page_party_brand():
- """Serve the cached theme while one worker thread refreshes it."""
- if (DATABASE_URL and time.time()-_PARTY_BRAND_CACHE["loaded_at"]>=10
-     and _PARTY_BRAND_REFRESH_LOCK.acquire(blocking=False)):
-  def refresh():
-   try:
-    active_party_brand()
-   finally:
-    _PARTY_BRAND_REFRESH_LOCK.release()
-  try:
-   threading.Thread(target=refresh,name="party-brand-refresh",daemon=True).start()
-  except RuntimeError:
-   _PARTY_BRAND_REFRESH_LOCK.release()
-   app.logger.exception("Could not schedule party branding refresh")
- return dict(_PARTY_BRAND_CACHE["value"])
+ return active_party_brand()
 
 
 def active_brand_asset_path(party_code=None):
@@ -584,26 +539,12 @@ def admin_party_branding():
   supplied=request.form.get("csrf_token","")
   if not supplied or not hmac.compare_digest(supplied,token):
    error="Security token expired. Reload the page and try again."
+  elif request.form.get("party_code") != "ODM":
+   error="This voting service is assigned to ODM."
   else:
-   code=str(request.form.get("party_code") or "").upper()
-   if code not in PARTY_BRANDS:
-    error="Select ODM or UDA."
-   elif not DATABASE_URL:
-    error="DATABASE_URL is required so all deployed services can share one party setting."
-   else:
-    try:
-     init_party_branding_db()
-     with psycopg.connect(pg_url(),connect_timeout=5,options="-c statement_timeout=10000") as conn:
-      conn.execute("""INSERT INTO app_party_branding(singleton,party_code,updated_at)
-       VALUES(TRUE,%s,NOW()) ON CONFLICT(singleton) DO UPDATE
-       SET party_code=EXCLUDED.party_code,updated_at=NOW()""",(code,))
-     _PARTY_BRAND_CACHE.update(loaded_at=0.0,value=dict(PARTY_BRANDS[code]))
-     message=f"{PARTY_BRANDS[code]['name']} branding is now active throughout the system."
-    except Exception as exc:
-     app.logger.exception("Party branding update failed")
-     error=f"Branding could not be updated: {exc}"
- return render_template("admin_party_branding.html",brands=PARTY_BRANDS,
-                        active=active_party_brand(force=bool(message)),csrf_token=token,
+   message="ODM branding is active on this voting service."
+ return render_template("admin_party_branding.html",brands={"ODM":PARTY_BRANDS["ODM"]},
+                        active=active_party_brand(),csrf_token=token,
                         message=message,error=error)
 
 
@@ -4703,6 +4644,10 @@ def review():
 def cast():
  if "voter_id" not in session:return redirect(url_for("home"))
  geo=session["geo"]
+ ready,lock,_=voting_stream_ready()
+ if not ready or any(norm_key(lock.get(key))!=norm_key(geo.get(key))
+                     for key in ("session_date","county","constituency","ward","poll_station","stream")):
+  return Response("The ballot no longer matches an open stream on this terminal.",status=409)
  try:
   contests=electronic_ballot_contests(geo)
  except Exception:
