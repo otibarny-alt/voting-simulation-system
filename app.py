@@ -559,9 +559,9 @@ def apply_party_branding_to_html(response):
   html=response.get_data(as_text=True)
   # Keep the square party emblem separate from generic banner rewriting.
   emblem_url=url_for("static",filename="terminal_party_emblem.webp",v="odm1")
-  html=re.sub(r"""(?i)/static/(?:voting_terminal_(?:odm|uda)_logo\.webp|(?:brand_uda_header|uda_logo)\.png)(?:\?[^"'\s<>]*)?""",
+  html=re.sub(r"""(?i)/static/(?:voting_terminal_(?:odm|uda)_logo\.webp|uda-terminal-logo\.webp|(?:brand_uda_header|uda_logo)\.png)(?:\?[^"'\s<>]*)?""",
               lambda _match:emblem_url,html) if request.endpoint in {
-               "home","start","next_voter","confirm_member","cancel_member","cast"
+               "home","start","next_voter","confirm_member","cancel_member","cast","stream_control"
               } else html
   # These two legacy, cache-busting image routes intentionally retain their
   # distinct ODM artwork while ODM is selected.  Under UDA they must both use
