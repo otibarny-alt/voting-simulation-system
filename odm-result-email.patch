@@ -1,0 +1,96 @@
+diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -4339,5 +4339,5 @@
+ def opening_report_agent_rows(geo,catalog,party_code=None):
+  positions=[{"key":key,"title":title,"candidates":catalog.get(key,[])}
+-            for key,title,_slots in ELECTIONS]
++            for key,title,_slots in ELECTIONS if key!="president"]
+  populate_report_agents(geo,(candidate for pos in positions for candidate in pos["candidates"]),party_code)
+  return positions
+@@ -5222,5 +5222,5 @@
+   init_terminal_lock_db()
+   init_repository_db()
+-  required={key for key,_,_ in ELECTIONS}
++  required={key for key,_,_ in ELECTIONS if key!="president"}
+   def area_key(county,constituency,ward,station,stream):
+    return tuple(station_key(value) for value in (county,constituency,ward,station,stream))
+@@ -6366,4 +6366,5 @@
+ 
+  for e in cfg():
++  if e["key"]=="president":continue
+   candidates=[]
+   seen=set()
+@@ -6843,5 +6844,5 @@
+  if not DATABASE_URL:return jsonify({"ok":False,"error":"Central repository requires DATABASE_URL (shared PostgreSQL)."}),503
+  data=request.get_json(silent=True) or {}; election=str(data.get("election","")).strip().lower(); report_html=str(data.get("report_html","")).strip()
+- allowed={k:t for k,t,_ in ELECTIONS}
++ allowed={k:t for k,t,_ in ELECTIONS if k!="president"}
+  if election not in allowed or not report_html:return jsonify({"ok":False,"error":"Invalid report."}),400
+  if data.get("closed_at")!=row["closed_at"]:
+@@ -11044,4 +11045,5 @@
+  missing=0
+  for election,_,_ in ELECTIONS:
++  if election=="president":continue
+   candidates=_ballot_candidates_for_position(catalog,election,geo) if method=="paper" else catalog.get(election,[])
+   if method=="paper" and len(candidates)<2:
+@@ -11223,15 +11225,12 @@
+  data=request.get_json(silent=True)
+  if not isinstance(data,dict):
+-  abort(400)
++  return jsonify(ok=False,error="Invalid result email request."),400
+  token=session.get("tally_email_csrf","")
+  if not token or not hmac.compare_digest(token.encode(),str(data.get("token") or "").encode()):
+-  abort(403)
+- available,ref,row=tallies_available()
+- if not available or data.get("closed_at")!=row["closed_at"]:
+-  return jsonify(ok=False,error="Refresh the tally page for the current stream closing."),409
++  return jsonify(ok=False,error="This tally page expired. Reload it in the authorized terminal or admin session."),403
+  election=data.get("election")
+- allowed={key:title for key,title,_ in ELECTIONS}
++ allowed={key:title for key,title,_ in ELECTIONS if key!="president"}
+  if not isinstance(election,str) or election not in allowed:
+-  abort(400)
++  return jsonify(ok=False,error="This contest is not eligible for result email processing."),400
+  if not SMTP_HOST or not SMTP_FROM_EMAIL or not DATABASE_URL:
+   return jsonify(ok=False,error="Result emails need the server’s mail and report database settings."),503
+@@ -11240,4 +11239,7 @@
+  sent=0
+  try:
++  available,ref,row=tallies_available()
++  if not available or data.get("closed_at")!=row["closed_at"]:
++   return jsonify(ok=False,error="Refresh the tally page for the current stream closing."),409
+   method,ready=closed_report_readiness(ref)
+   if not ready or method not in STATION_VOTING_METHODS:
+@@ -11315,5 +11317,5 @@
+  election=str(data.get("election","")).strip().lower()
+  report_html=str(data.get("report_html","")).strip()
+- allowed={k:t for k,t,_ in ELECTIONS}
++ allowed={k:t for k,t,_ in ELECTIONS if k!="president"}
+  if election not in allowed:
+   return jsonify({"ok":False,"error":"Invalid tally report."}),400
+diff --git a/templates/tallies.html b/templates/tallies.html
+--- a/templates/tallies.html
++++ b/templates/tallies.html
+@@ -23,5 +23,5 @@
+ </div>
+ 
+-{% for s in sections %}
++{% for s in sections if s.key != 'president' %}
+ <div class="card tally-section" id="tally-{{s.key}}">
+ {% if report_header_image_url %}
+@@ -364,6 +364,12 @@
+           })
+         });
+-        const result=await response.json();
+-        if(!response.ok || !result.ok) throw new Error(result.error || 'Email delivery was interrupted.');
++        if(response.redirected || response.status===401 || response.status===403){
++          throw new Error('Reload the tally page in the authorized terminal or admin session before retrying.');
++        }
++        const result=await response.json().catch(()=>null);
++        if(!result || typeof result !== 'object'){
++          throw new Error('Email service returned an unexpected response (HTTP '+response.status+'). Check the voting service logs before retrying.');
++        }
++        if(!response.ok || !result.ok) throw new Error(result.error || 'Email delivery was interrupted (HTTP '+response.status+').');
+         if(result.busy) {
+           outstanding=true;
