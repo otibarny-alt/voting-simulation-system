@@ -6,12 +6,15 @@
  <link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}">
  <style>
   body{background:#f4f6f8}.lookup-wrap{max-width:620px;margin:36px auto;padding:0 18px}.lookup-card{background:#fff;border:1px solid #ddd;border-radius:14px;padding:26px;box-shadow:0 5px 24px #0001}.odm-logo{display:block;width:100%;max-height:112px;object-fit:contain;margin:0 auto 22px}.lookup-card h1{margin-top:0}.lookup-card label{display:block;font-weight:800;margin:13px 0 7px}.lookup-card input{box-sizing:border-box;width:100%;padding:13px;border:1px solid #aaa;border-radius:8px;font-size:18px}.lookup-card button{width:100%;margin-top:12px;padding:13px;border:3px solid #ef7d00;border-radius:8px;background:#111;color:#fff;font-size:17px;font-weight:850;cursor:pointer}.station-banner{margin:14px 0 12px;padding:15px;border-radius:9px;background:#fff2df;border-left:6px solid #ef7d00}.station-banner strong,.station-banner span{display:block}.connection-status{margin:0 0 18px;padding:9px 12px;border-radius:8px;background:#eaf7ed;color:#155724;font-weight:800}.connection-status.reconnecting{background:#fff3cd;color:#6b4b00}.connection-status.replaced{background:#fdecec;color:#8a1d1d}.logout-link{float:right;color:#8a1d1d;font-weight:750}.serial-result{margin-top:20px;padding:22px;border:2px solid #218838;border-radius:10px;background:#eaf7ed}.result-row{padding:11px 0;border-bottom:1px solid #b8d8bf}.result-row:last-child{border-bottom:0}.result-row small{display:block;color:#345;margin-bottom:5px;font-weight:700}.result-row strong{font-size:21px}.result-row:first-child strong{font-size:30px;letter-spacing:1px}.lookup-error{margin-top:18px;padding:13px;border:1px solid #c75b5b;border-radius:8px;background:#fdecec}.privacy-note{margin-top:16px;color:#666;font-size:13px}
+  .serial-popup{box-sizing:border-box;width:calc(100% - 32px);max-width:480px;max-height:85vh;padding:22px;border:1px solid #218838;border-radius:14px;background:#fff;color:#17212b}
+  .serial-popup::backdrop{background:#16222999}
+  .serial-popup .serial-result{margin:0;padding:14px}
  </style>
 </head>
 <body>
 <main class="lookup-wrap">
  <section class="lookup-card">
-  <img class="odm-logo" src="{{ url_for('static', filename='serial-lookup-odm-identity.png') }}" alt="ODM Voters Verification System">
+  <img class="odm-logo" src="{{ url_for('voter_lookup_banner_v23_212',release='v23_214') }}" alt="ODM Voters Verification System">
   <h1>ID to Serial Number Lookup</h1>
   {% if not lookup_terminal %}
   <p>Sign in with the dedicated Serial Lookup ID and password assigned to this polling station.</p>
@@ -34,20 +37,45 @@
   <form method="post" autocomplete="off">
    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
    <label for="national_id">National ID</label>
-   <input id="national_id" name="national_id" value="{{ national_id }}" inputmode="numeric" pattern="[0-9]{7,8}" maxlength="8" autocomplete="off" required autofocus>
+   <input id="national_id" name="national_id" value="{{ national_id }}" inputmode="numeric" pattern="[0-9]{7,8}" maxlength="8" autocomplete="off" required{% if not serial_no %} autofocus{% endif %}>
    <button type="submit">Find Serial Number</button>
   </form>
   {% endif %}
-  {% if serial_no %}<div class="serial-result">
+  {% if lookup_terminal and serial_no %}
+  <dialog id="serialPopup" class="serial-popup" aria-labelledby="serialPopupTitle" open>
+   <h2 id="serialPopupTitle">Serial Number Found</h2>
+   <div class="serial-result">
    <div class="result-row"><small>Serial Number</small><strong>{{ serial_no }}</strong></div>
    <div class="result-row"><small>Voter's Name</small><strong>{{ full_name or 'Not recorded' }}</strong></div>
    <div class="result-row"><small>Polling Station</small><strong>{{ (polling_station or 'Not recorded')|replace('_',' ')|title }}</strong></div>
-  </div>{% endif %}
+   </div>
+   <form method="get" action="{{ url_for('id_serial_lookup') }}">
+    <button type="submit" autofocus>Next Voter</button>
+   </form>
+  </dialog>
+  {% endif %}
   {% if error %}<div class="lookup-error">{{ error }}</div>{% endif %}
   <div class="privacy-note">This standalone page is restricted to the signed-in polling station and does not provide access to system administration.</div>
  </section>
 </main>
 {% if lookup_terminal %}<script>
+const serialPopup = document.getElementById("serialPopup");
+if (serialPopup && typeof serialPopup.showModal === "function") {
+ const idEntry = document.getElementById("national_id");
+ serialPopup.removeAttribute("open");
+ serialPopup.showModal();
+ serialPopup.querySelector("form").addEventListener("submit", event => {
+  event.preventDefault();
+  serialPopup.close();
+ });
+ serialPopup.addEventListener("close", () => {
+  serialPopup.remove();
+  idEntry.defaultValue = "";
+  idEntry.value = "";
+  idEntry.focus();
+ });
+}
+
 (function(){
  const status=document.getElementById("connectionStatus");
  let timer=null,failures=0;
