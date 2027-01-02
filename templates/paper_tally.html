@@ -8,6 +8,26 @@
 #paper-tally-confirmation button{flex:1 1 auto;min-height:44px;font-size:1rem;cursor:pointer}
 #paper-tally-confirmation button:focus-visible{outline:3px solid #1d4c85;outline-offset:2px}
 #paper-tally-confirmation .review{background:#fff;color:#172033;border:1px solid #818a98}
+
+/* Keep names and recorded values readable from across the tally desk. */
+.category-card h2{font-size:clamp(24px,3vw,32px);font-weight:800}
+.category-card .paper-table{table-layout:fixed}
+.category-card .paper-table th{font-size:clamp(15px,2vw,20px)}
+.category-card .paper-table th:first-child{width:60%}
+.category-card .paper-table td{padding:12px 9px}
+.category-card .paper-table tbody td:first-child{
+ font-size:clamp(18px,2.3vw,27px);font-weight:800;
+ line-height:1.2;color:#152033;overflow-wrap:anywhere
+}
+.category-card .paper-input{
+ box-sizing:border-box;width:min(100%,9rem);min-height:54px;
+ padding:6px 8px;border:2px solid #475569;border-radius:6px;
+ background:#fff;color:#111827;font-size:clamp(25px,3.1vw,36px);
+ font-weight:800;text-align:center;font-variant-numeric:tabular-nums
+}
+.category-card .paper-input:focus{outline:3px solid #175eb5;outline-offset:2px}
+.category-card .category-limit,.category-card .category-total{font-size:clamp(18px,2.1vw,24px)}
+.category-card .category-total span{font-size:1.2em;font-variant-numeric:tabular-nums}
 </style></head>
 <body><main>
 <h1>Paper Ballot Tally Submission</h1>
