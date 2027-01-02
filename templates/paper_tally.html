@@ -31,7 +31,7 @@
 
 .paper-tally-emblem{display:block;margin:0 auto 16px;object-fit:contain}
 .paper-tally-candidate{display:flex;align-items:center;gap:clamp(6px,1.5vw,14px)}
-.paper-tally-candidate img{flex:none;display:block;width:clamp(32px,6vw,56px);height:auto;aspect-ratio:4/5;object-fit:contain;background:#f2f4f7;border-radius:5px}
+.paper-tally-candidate img{flex:none;display:block;width:clamp(64px,12vw,112px);height:auto;aspect-ratio:4/5;object-fit:contain;background:#f2f4f7;border-radius:5px}
 .paper-tally-candidate span{min-width:0;overflow-wrap:anywhere}
 </style></head>
 <body><main>
@@ -48,7 +48,7 @@
 {% if section.candidates %}<table class="paper-table"><thead><tr><th>Candidate</th><th>Paper votes counted</th></tr></thead><tbody>
 {% for candidate in section.candidates %}<tr>
 <td><div class="paper-tally-candidate">
-{% if candidate.photo_url %}<img src="{{ candidate.photo_url }}" alt="" width="56" height="70" loading="lazy" decoding="async">{% endif %}
+{% if candidate.photo_url %}<img src="{{ candidate.photo_url }}" alt="" width="112" height="140" loading="lazy" decoding="async">{% endif %}
 <span>{{ candidate.name }}</span></div><input type="hidden" name="election" value="{{ section.key }}"><input type="hidden" name="candidate_id" value="{{ candidate.candidate_id }}"><input type="hidden" name="candidate_name" value="{{ candidate.name }}"></td>
 <td><input class="paper-input" type="number" name="paper_votes" min="0" step="1" value="{{ draft_votes.get((section.key, candidate.candidate_id|string), default_vote) }}" required aria-label="Paper votes for {{ candidate.name }}"></td>
 </tr>{% endfor %}</tbody></table><div class="category-total" aria-live="polite">Category paper total: <span>0</span> / {{ paper_voter_limit }}</div>{% else %}<p>No approved candidates are available for this category.</p>{% endif %}</section>{% endfor %}
