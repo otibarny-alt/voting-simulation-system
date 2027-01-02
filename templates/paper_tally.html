@@ -28,8 +28,14 @@
 .category-card .paper-input:focus{outline:3px solid #175eb5;outline-offset:2px}
 .category-card .category-limit,.category-card .category-total{font-size:clamp(18px,2.1vw,24px)}
 .category-card .category-total span{font-size:1.2em;font-variant-numeric:tabular-nums}
+
+.paper-tally-emblem{display:block;margin:0 auto 16px;object-fit:contain}
+.paper-tally-candidate{display:flex;align-items:center;gap:clamp(6px,1.5vw,14px)}
+.paper-tally-candidate img{flex:none;display:block;width:clamp(32px,6vw,56px);height:auto;aspect-ratio:4/5;object-fit:contain;background:#f2f4f7;border-radius:5px}
+.paper-tally-candidate span{min-width:0;overflow-wrap:anywhere}
 </style></head>
 <body><main>
+<img class="paper-tally-emblem" src="{{ url_for('static', filename='paper_tally_party_emblem.webp') }}" alt="Orange Democratic Movement" width="104" height="104">
 <h1>Paper Ballot Tally Submission</h1>
 <div class="card"><b>Polling station:</b> {{ ref.poll_station }}<br><b>Stream:</b> {{ ref.stream }}<br><b>County / Constituency / Ward:</b> {{ ref.county }} / {{ ref.constituency }} / {{ ref.ward }}</div>
 {% if error %}<div class="error"><b>{{ error }}</b></div>{% endif %}
@@ -41,7 +47,9 @@
 {% for section in sections %}<section class="card category-card" data-category="{{ section.key }}" data-limit="{{ paper_voter_limit }}"><h2>{{ section.title }}</h2><div class="category-limit">Maximum paper votes in this category: {{ paper_voter_limit }}</div>
 {% if section.candidates %}<table class="paper-table"><thead><tr><th>Candidate</th><th>Paper votes counted</th></tr></thead><tbody>
 {% for candidate in section.candidates %}<tr>
-<td>{{ candidate.name }}<input type="hidden" name="election" value="{{ section.key }}"><input type="hidden" name="candidate_id" value="{{ candidate.candidate_id }}"><input type="hidden" name="candidate_name" value="{{ candidate.name }}"></td>
+<td><div class="paper-tally-candidate">
+{% if candidate.photo_url %}<img src="{{ candidate.photo_url }}" alt="" width="56" height="70" loading="lazy" decoding="async">{% endif %}
+<span>{{ candidate.name }}</span></div><input type="hidden" name="election" value="{{ section.key }}"><input type="hidden" name="candidate_id" value="{{ candidate.candidate_id }}"><input type="hidden" name="candidate_name" value="{{ candidate.name }}"></td>
 <td><input class="paper-input" type="number" name="paper_votes" min="0" step="1" value="{{ draft_votes.get((section.key, candidate.candidate_id|string), default_vote) }}" required aria-label="Paper votes for {{ candidate.name }}"></td>
 </tr>{% endfor %}</tbody></table><div class="category-total" aria-live="polite">Category paper total: <span>0</span> / {{ paper_voter_limit }}</div>{% else %}<p>No approved candidates are available for this category.</p>{% endif %}</section>{% endfor %}
 <div id="limit-error" class="error" hidden><b>Submission blocked:</b> one or more category totals exceed the number of voters recorded for Paper Voting in this stream.</div><div id="empty-error" class="error" hidden><b>Submission blocked:</b> paper voters are recorded for this stream, so at least one counted paper vote must be entered. A category with no counted votes may remain zero.</div><div class="actions"><button class="submit" id="submit-paper-tallies" type="submit">Submit and Lock Paper Tallies</button></div></form>
