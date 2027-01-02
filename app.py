@@ -150,7 +150,9 @@ AGENTS_LOGIN = os.getenv("AGENTS_LOGIN_FILENAME", "agents_login.csv")
 DATA_UPLOAD_DIR = os.getenv("DATA_UPLOAD_DIR", "").strip()
 VOTING_OPEN_TIME = os.getenv("VOTING_OPEN_TIME", "").strip()
 VOTING_CLOSE_TIME = os.getenv("VOTING_CLOSE_TIME", "").strip()
-REPORT_HEADER_IMAGE_URL = os.getenv("REPORT_HEADER_IMAGE_URL", "/static/odm_report_header.png").strip()
+ODM_REPORT_EMBLEM = "odm_report_emblem_v1.png"
+REPORT_HEADER_IMAGE_URL = f"/static/{ODM_REPORT_EMBLEM}"
+_LEGACY_REPORT_HEADER_URL = os.getenv("REPORT_HEADER_IMAGE_URL", "").strip()
 KOBO_BASE_URL = os.getenv("KOBO_BASE_URL", "https://kf.kobotoolbox.org").rstrip("/")
 MEMBERSHIP_ASSET_UID = os.getenv("MEMBERSHIP_ASSET_UID", "").strip()
 KOBO_API_TOKEN = os.getenv("KOBO_API_TOKEN", "").strip()
@@ -425,6 +427,27 @@ def page_party_brand():
  return active_party_brand()
 
 
+def odm_report_emblem_path():
+ return os.path.join(app.static_folder,ODM_REPORT_EMBLEM)
+
+
+def use_odm_report_logo(html):
+ """Normalize known legacy report header images without changing portraits."""
+ def replace_src(match):
+  src=match.group(2)
+  path=src.split("?",1)[0].split("#",1)[0].lower()
+  filename=path.rsplit("/",1)[-1]
+  if (src==_LEGACY_REPORT_HEADER_URL or "/party-brand/asset/" in path
+      or filename in {"uda-terminal-logo.webp","voting_terminal_uda_logo.webp",
+                      "brand_uda_header.png","uda_logo.png","uda-logo.png",
+                      "odm_screen_header.png","odm_report_header.png","odm_pdf_header.jpg",
+                      "brand_odm_header.png","voter_totals_pdf_header.png"}):
+   return match.group(1)+REPORT_HEADER_IMAGE_URL+match.group(3)
+  return match.group(0)
+ return re.sub(r"""(<img\b[^>]*?\s+src\s*=\s*["'])([^"']+)(["'])""",
+               replace_src,html,flags=re.IGNORECASE)
+
+
 def active_brand_asset_path(party_code=None):
  code=str(party_code or "").strip().upper()
  brand=dict(PARTY_BRANDS.get(code)) if code in PARTY_BRANDS else active_party_brand()
@@ -557,6 +580,14 @@ def apply_party_branding_to_html(response):
   brand=page_party_brand()
   header_url=active_brand_header_url(brand)
   html=response.get_data(as_text=True)
+  if request.endpoint in {
+   "stream_report","tallies","close_stream","opening_report_repository",
+   "report_repository","report_repository_category","admin_voters_register",
+   "unopposed_candidates","admin_unopposed_candidates","contest_winners",
+   "admin_contest_winners","winners_runners_up","admin_winners_runners_up",
+  }:
+   html=use_odm_report_logo(html)
+   header_url=REPORT_HEADER_IMAGE_URL
   # Keep the square party emblem separate from generic banner rewriting.
   emblem_url=url_for("static",filename="terminal_party_emblem.webp",v="odm1")
   html=re.sub(r"""(?i)/static/(?:voting_terminal_(?:odm|uda)_logo\.webp|uda-terminal-logo\.webp|(?:brand_uda_header|uda_logo)\.png)(?:\?[^"'\s<>]*)?""",
@@ -6492,7 +6523,7 @@ def render_tally_pdf_reportlab(report_html, ref=None):
  # odm_report_header.png in an older build was truncated. Use the validated
  # screen header and verify it before ReportLab receives it; branding must
  # never be allowed to abort all five nomination-report deposits.
- header_path=active_brand_asset_path(ref.get("party_code"))
+ header_path=odm_report_emblem_path()
  try:
   with PILImage.open(header_path) as header_check:header_check.verify()
   story.extend([RLImage(header_path,width=190*mm,height=31*mm,kind="proportional"),Spacer(1,2*mm)])
@@ -6617,7 +6648,7 @@ def render_tally_pdf(report_html, ref=None):
  """
  pdf_header_html=""
  try:
-  header_path=active_brand_asset_path()
+  header_path=odm_report_emblem_path()
   if os.path.isfile(header_path):
    import base64
    with open(header_path,"rb") as f: header_b64=base64.b64encode(f.read()).decode("ascii")
@@ -6628,7 +6659,7 @@ def render_tally_pdf(report_html, ref=None):
    pdf_header_html='<div class="pdf-odm-header"><img src="'+u+'" alt="ODM Report Header"></div>'
  except Exception as exc: app.logger.warning("Could not prepare repository PDF header: %s",exc)
  geo_ident='<table border="1" cellspacing="0" cellpadding="3" width="100%" style="border:1px solid #777;margin:0 0 5px 0;font-size:9pt;line-height:1.05"><tr><td colspan="2" align="center" style="background:#f2f2f2;font-weight:bold;font-size:9.5pt;padding:3px"><b>REPORT LOCATION IDENTIFICATION</b></td></tr><tr><td width="50%"><b>County:</b> '+str(escape(ref.get('county','') or '—'))+'</td><td width="50%"><b>Constituency:</b> '+str(escape(ref.get('constituency','') or '—'))+'</td></tr><tr><td><b>Ward:</b> '+str(escape(ref.get('ward','') or '—'))+'</td><td><b>Polling Station Stream:</b> '+str(escape(ref.get('poll_station','') or '—'))+' — '+str(escape(ref.get('stream','') or '—'))+'</td></tr></table>'
- html='<!doctype html><html><head><meta charset="utf-8"><style>'+css+' .pdf-odm-header{text-align:center;margin:0 0 4px}.pdf-odm-header img{width:100%;height:auto}.pdf-stream-ident{border:1px solid #9a9a9a;background:#f7f7f7;padding:7px 9px;margin:0 0 10px;font-size:10.5pt;line-height:1.35}.pdf-stream-ident .pdf-ident-title{text-align:center;font-weight:700;font-size:11pt;margin:0 0 5px}.pdf-stream-ident table{width:100%;border-collapse:collapse;margin:0}.pdf-stream-ident td{width:50%;border:1px solid #c5c5c5;padding:5px 7px;vertical-align:top}</style></head><body>'+pdf_header_html+geo_ident+'<div style="font-weight:700;color:#9b0000;margin-bottom:5px;font-size:9pt">TRAINING / SIMULATION ONLY — no official vote was cast.</div>'+report_html+'</body></html>'
+ html='<!doctype html><html><head><meta charset="utf-8"><style>'+css+' .pdf-odm-header{text-align:center;margin:0 0 4px}.pdf-odm-header img{width:31mm;height:31mm}.pdf-stream-ident{border:1px solid #9a9a9a;background:#f7f7f7;padding:7px 9px;margin:0 0 10px;font-size:10.5pt;line-height:1.35}.pdf-stream-ident .pdf-ident-title{text-align:center;font-weight:700;font-size:11pt;margin:0 0 5px}.pdf-stream-ident table{width:100%;border-collapse:collapse;margin:0}.pdf-stream-ident td{width:50%;border:1px solid #c5c5c5;padding:5px 7px;vertical-align:top}</style></head><body>'+pdf_header_html+geo_ident+'<div style="font-weight:700;color:#9b0000;margin-bottom:5px;font-size:9pt">TRAINING / SIMULATION ONLY — no official vote was cast.</div>'+use_odm_report_logo(report_html)+'</body></html>'
  buf=BytesIO()
  try:
   from xhtml2pdf import pisa
@@ -7840,7 +7871,7 @@ def voter_totals_pdf(rows,meta,filters):
   canvas.drawRightString(page_width-14*mm,8*mm,f"Page {doc.page}");canvas.restoreState()
  doc=SimpleDocTemplate(output,pagesize=landscape(A4),rightMargin=14*mm,leftMargin=14*mm,
   topMargin=11*mm,bottomMargin=14*mm,title=f"ODM Voter Totals by {meta['level_label']}")
- story=[];logo_path=os.path.join(app.root_path,"static","voter_totals_pdf_header.png")
+ story=[];logo_path=odm_report_emblem_path()
  if os.path.isfile(logo_path):story.append(RLImage(logo_path,width=178*mm,height=36.8*mm,kind="proportional"))
  scope_parts=[f"{key.replace('_',' ').title()}: {value}" for key,value in filters.items() if value]
  scope=" | ".join(scope_parts) if scope_parts else "National register"
@@ -9695,7 +9726,7 @@ def unopposed_candidates_pdf(rows,filters,position):
   canvas.drawRightString(page_width-14*mm,8*mm,f"Page {doc.page}");canvas.restoreState()
  doc=SimpleDocTemplate(output,pagesize=landscape(A4),rightMargin=12*mm,leftMargin=12*mm,
   topMargin=10*mm,bottomMargin=14*mm,title="ODM Unopposed Candidates / Direct Nomination")
- story=[];logo_path=os.path.join(app.root_path,"static","voter_totals_pdf_header.png")
+ story=[];logo_path=odm_report_emblem_path()
  if os.path.isfile(logo_path):story.append(RLImage(logo_path,width=178*mm,height=36.8*mm,kind="proportional"))
  scope_parts=[f"{key.replace('_',' ').title()}: {value}" for key,value in filters.items() if value]
  if position!="all":scope_parts.append("Position: "+next((title for key,title,_step in ELECTIONS if key==position),position.upper()))
@@ -10126,7 +10157,7 @@ def terminal_credentials_pdf(assignments,filters):
  secret_style=ParagraphStyle("CredentialSecret",parent=cell_style,fontName="Courier-Bold",fontSize=6.4)
  header_style=ParagraphStyle("CredentialHeader",parent=cell_style,fontName="Helvetica-Bold",
                              textColor=colors.white,alignment=TA_CENTER)
- header_path=active_brand_asset_path()
+ header_path=odm_report_emblem_path()
  def page_header_footer(canvas,doc):
   canvas.saveState()
   if os.path.isfile(header_path):
@@ -10842,7 +10873,7 @@ def render_opening_report_pdf(row,position_rows):
  warning_style=ParagraphStyle("OpeningWarning",parent=styles["BodyText"],fontSize=10,
                               leading=13,alignment=TA_CENTER,textColor=colors.HexColor("#a84c00"),spaceAfter=10)
  story=[]
- header_path=active_brand_asset_path()
+ header_path=odm_report_emblem_path()
  if os.path.isfile(header_path):
   try:
    story.extend([RLImage(header_path,width=181*mm,height=31*mm,kind="proportional"),Spacer(1,4*mm)])
