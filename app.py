@@ -580,6 +580,9 @@ def apply_party_branding_to_html(response):
   brand=page_party_brand()
   header_url=active_brand_header_url(brand)
   html=response.get_data(as_text=True)
+  if request.endpoint in {"ballot","review"}:
+   html=use_odm_report_logo(html)
+   header_url=REPORT_HEADER_IMAGE_URL
   if request.endpoint in {
    "stream_report","tallies","close_stream","opening_report_repository",
    "report_repository","report_repository_category","admin_voters_register",
@@ -899,6 +902,18 @@ def _candidate_catalog_key_lock(cache_key):
  with _CANDIDATE_CATALOG_CACHE_LOCK:
   return _CANDIDATE_CATALOG_KEY_LOCKS.setdefault(cache_key,threading.Lock())
 
+def odm_governor_running_mate(row):
+ """Read only the explicitly linked deputy supplied by the candidate portal."""
+ mate=row.get("running_mate")
+ if not isinstance(mate,dict):
+  return None
+ name=str(mate.get("name") or mate.get("full_name") or "").strip()
+ if not name:
+  return None
+ photo=str(mate.get("photo_url") or "").strip()
+ return {"name":name,"photo_url":urljoin(CANDIDATE_PORTAL_BASE_URL.rstrip("/")+"/",photo) if photo else ""}
+
+
 def candidate_portal_catalog(geo, party_code=None, *, include_email=False):
  party_code=str(party_code or active_party_brand().get("code") or "ODM").strip().upper()
  cache_key=(party_code,)+tuple(norm_key(geo.get(k,"")) for k in ("county","constituency","ward"))
@@ -961,7 +976,7 @@ def candidate_portal_catalog(geo, party_code=None, *, include_email=False):
    "membership_no":str(row.get("membership_no","")).strip(),
    "bio":str(row.get("bio","")).strip(),
    "photo_url":row.get("photo_url"),
-   "running_mate":row.get("running_mate") if isinstance(row.get("running_mate"),dict) else None,
+   "running_mate":odm_governor_running_mate(row) if party_code=="ODM" and key=="governor" else (row.get("running_mate") if isinstance(row.get("running_mate"),dict) else None),
    "county":str(row.get("county","")).strip(),
    "constituency":str(row.get("constituency","")).strip(),
    "ward":str(row.get("ward","")).strip(),
@@ -7996,7 +8011,7 @@ def _draw_emergency_ballot_watermark(canvas,doc):
   canvas.setFillColor(colors.HexColor("#fff7ed"))
   canvas.rect(0,0,page_width,page_height,stroke=0,fill=1)
   from reportlab.lib.utils import ImageReader
-  logo=ImageReader(os.path.join(app.root_path,"static","odm-ballot-watermark.webp"))
+  logo=ImageReader(os.path.join(app.root_path,"static","terminal_party_emblem.webp"))
   canvas.setFillAlpha(0.12)
   size=24*mm
   for column in range(4):
@@ -8101,7 +8116,7 @@ def emergency_ballot_banner_v23_209():
  """Serve the current ballot banner without browser or proxy caching."""
  if not repository_admin_logged_in():
   return Response("Administrator login required.",status=403,mimetype="text/plain")
- path=os.path.join(app.root_path,"static","odm_2027_nominations_ballot_banner_ecc_v2.png")
+ path=os.path.join(app.root_path,"static","odm_paper_ballot_header_v1.png")
  if not os.path.isfile(path):return Response("Ballot banner is unavailable.",status=404,mimetype="text/plain")
  response=send_file(path,mimetype="image/png",max_age=0,conditional=False)
  response.headers["Cache-Control"]="no-store, no-cache, must-revalidate, max-age=0"
@@ -8125,7 +8140,7 @@ def download_emergency_ballots_pdf():
   name_style=ParagraphStyle("CandidateName",parent=styles["Normal"],fontSize=9,leading=10.5,fontName="Helvetica-Bold")
   # Versioned filename forces Render/browser caches to load the current NECC
   # ballot banner instead of retaining the earlier 20th-anniversary artwork.
-  logo_path=os.path.join(app.root_path,"static","odm_2027_nominations_ballot_banner_ecc_v2.png")
+  logo_path=os.path.join(app.root_path,"static","odm_paper_ballot_header_v1.png")
   for copy_number in range(1,copies+1):
    for section in sections:
     position,title=section["key"],section["title"]
@@ -8159,7 +8174,7 @@ def download_emergency_ballots_pdf():
      card_rows=[[_ballot_candidate_photo(candidate.get("photo_url")),candidate_text,checkbox]]
      mate=candidate.get("running_mate")
      if mate:
-      deputy_text=Paragraph(str(escape(mate.get("name") or ""))+"<br/>Running mate",card_style)
+      deputy_text=Paragraph(str(escape(mate.get("name") or ""))+"<br/>Deputy Governor",card_style)
       card_rows=[[
        [_ballot_candidate_photo(candidate.get("photo_url")),candidate_text],
        [_ballot_candidate_photo(mate.get("photo_url")),deputy_text],
