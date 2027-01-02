@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Administrator Results Dashboards</title>
+<main style="max-width:42rem;margin:2rem auto;padding:1rem;font-family:system-ui">
+<h1>Administrator Results Dashboards</h1>
+{% if action %}
+<form id="handoff" action="{{ action }}" method="post">
+<input type="hidden" name="party_code" value="{{ party }}">
+<input type="hidden" name="grant" value="{{ grant }}">
+<button type="submit">Continue to results</button>
+</form>
+<script>document.getElementById('handoff').submit();</script>
+{% else %}
+<a href="{{ url_for('admin_data_files') }}">Back to Admin Data Files</a>
+{% for key, destination in destinations.items() %}
+<form method="post" style="margin:1rem 0">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit" name="dashboard" value="{{ key }}">Open {{ destination[1] }} Results</button>
+</form>
+{% endfor %}
+{% endif %}
+</main></html>

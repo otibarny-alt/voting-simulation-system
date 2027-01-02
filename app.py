@@ -9207,6 +9207,31 @@ def admin_data_files():
  )
 
 
+_ADMIN_RESULTS_DESTINATIONS={'governor': ('https://gubernatorial-simulation-results.onrender.com', 'Governor'), 'senator': ('https://senatorial-results-dashboard.onrender.com', 'Senator'), 'woman_rep': ('https://women-rep-results-dashboard.onrender.com', 'Women Representative'), 'mna': ('https://member-of-na-results-dashboard.onrender.com', 'MNA'), 'mca': ('https://member-of-ca-results-dashboard.onrender.com', 'MCA')}
+
+@app.route("/admin/data-files/results",methods=["GET","POST"])
+def admin_data_files_results():
+ if not repository_admin_logged_in():
+  return redirect(url_for("repository_admin_login",next=request.path))
+ if len(os.getenv("FLASK_SECRET_KEY","").strip())<32:
+  return Response("Administrator sign-in is not configured.",status=503)
+ party='ODM'
+ token=session.setdefault("admin_results_csrf",secrets.token_urlsafe(24))
+ if request.method=="GET":
+  return render_template("admin_results_access.html",destinations=_ADMIN_RESULTS_DESTINATIONS,csrf_token=token),200,{"Cache-Control":"private, no-store"}
+ if not hmac.compare_digest(token,request.form.get("csrf_token","")):
+  return Response("Reload Admin Data Files before opening a dashboard.",status=403)
+ audience=request.form.get("dashboard","")
+ destination=_ADMIN_RESULTS_DESTINATIONS.get(audience)
+ if not destination:
+  return Response("Unknown dashboard.",status=400)
+ key=os.getenv(party+"_RESULTS_ADMIN_KEY","").strip()
+ if len(key)<32:
+  return Response("Administrator results access is not configured.",status=503)
+ grant=URLSafeTimedSerializer(key,salt="results-admin-handoff-v1").dumps({"party":party,"audience":audience})
+ return render_template("admin_results_access.html",action=destination[0]+"/admin-results/handoff",party=party,grant=grant),200,{"Cache-Control":"private, no-store","Referrer-Policy":"no-referrer"}
+
+
 @app.route("/membership",methods=["GET","POST"])
 def membership_portal():
  """Public entry point for private membership status and change requests."""
