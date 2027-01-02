@@ -11,6 +11,7 @@
 .candidate-profile-card .governor-ticket-pair{grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:8px;align-items:start}
 .candidate-profile-card .governor-ticket-pair .candidate-photo-wrap{position:relative;box-sizing:border-box;width:100%;min-width:0;max-width:none;min-height:0;height:auto;aspect-ratio:4/5;overflow:hidden}
 .candidate-profile-card .governor-ticket-pair .candidate-photo-wrap img{position:absolute;inset:0;box-sizing:border-box;display:block;width:100%;height:100%;min-width:0;min-height:0;max-width:100%;max-height:100%;object-fit:contain}
+.ballot-save-actions #ballotElectButton{max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere}
 </style>
 <body class="voting-terminal-screen"><header><b>{{e.title}} — Training Ballot</b><span>Ballot {{step+1}} of {{total}}</span></header>
 <div class=demo>TRAINING / SIMULATION ONLY — not an official ballot.</div>
@@ -33,7 +34,7 @@
 <div class="candidate-grid">
 {% for c in e.candidates %}
 <div class="candidate-profile-card">
- <input id="c{{loop.index}}" type=radio name=candidate required value="{{c.candidate_id}}" {% if selected==c.candidate_id %}checked{% endif %}>
+ <input id="c{{loop.index}}" type=radio name=candidate required value="{{c.candidate_id}}" data-aspirant-name="{{ c.name }}" {% if selected==c.candidate_id %}checked{% endif %}>
  <label for="c{{loop.index}}">
   <div{% if c.running_mate %} class="ballot-ticket-pair{% if e.key == 'governor' %} governor-ticket-pair{% endif %}"{% endif %}>
    <div class="ballot-ticket-person">
@@ -59,7 +60,7 @@
 
 <div class="actions ballot-save-actions">
  {% if step>0 %}<a class='btn secondary' href='/ballot/{{step-1}}'>Back</a>{% else %}<span></span>{% endif %}
- <button type="submit" name="action" value="choose" class="ballot-save-button">SAVE SELECTED CANDIDATE & CONTINUE</button>
+ <button type="submit" name="action" value="choose" id="ballotElectButton" class="ballot-save-button">ELECT/CHAGUA</button>
 </div>
 </form>
 </div></div>
@@ -70,18 +71,20 @@ document.querySelectorAll('button[type="submit"]').forEach(function(btn){
   btn.classList.add('button-selected');
  });
 });
-const radios=[...document.querySelectorAll('input[name="candidate"]')];
-const status=document.getElementById('selection_status');
-function updateSelection(){
- if(!status) return;
- const r=radios.find(x=>x.checked);
- if(r){
-   const card=r.closest('.candidate-profile-card');
-   const name=card?card.querySelector('.candidate-name'):null;
-   status.textContent=(name?name.textContent:'Candidate')+' selected.';
- }else status.textContent='Select one candidate to continue / Chagua Mgombeaji mmoja na uendelee';
+const radios = [...document.querySelectorAll('input[name="candidate"]')];
+const status = document.getElementById('selection_status');
+const electButton = document.getElementById('ballotElectButton');
+
+function updateSelection() {
+ const selected = radios.find(radio => radio.checked);
+ const name = selected?.dataset.aspirantName.trim() || '';
+ electButton.textContent = name ? 'ELECT/CHAGUA ' + name : 'ELECT/CHAGUA';
+ electButton.disabled = !selected;
+ status.textContent = name ? name + ' selected.' :
+  'Select one candidate to continue / Chagua Mgombeaji mmoja na uendelee';
 }
-radios.forEach(r=>r.addEventListener('change',updateSelection));
+radios.forEach(radio => radio.addEventListener('change', updateSelection));
+window.addEventListener('pageshow', updateSelection);
 updateSelection();
 </script>
 </body>
