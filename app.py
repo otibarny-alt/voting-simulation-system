@@ -640,7 +640,9 @@ def apply_party_branding_to_html(response):
    if request.endpoint not in terminal_screens:
     main_link=f'<a id="global-main-dashboard-link" href="{url_for("main_navigation_dashboard")}" aria-label="Back to Main Navigation" title="Return to Main Navigation Dashboard">← Back to Main Navigation</a>'
    licence_link=""
-   if app.jinja_env.globals["terminal_licences_enabled"]() and not request.path.startswith("/stream-licences"):
+   if (request.endpoint not in terminal_screens | {"complete"}
+       and app.jinja_env.globals["terminal_licences_enabled"]()
+       and not request.path.startswith("/stream-licences")):
     licence_link=f'<a id="global-terminal-licence-link" href="{url_for("terminal_licensing.purchase")}">Terminals License</a>'
    if main_link or licence_link:
     dashboard_link=f'<nav id="global-main-dashboard-nav" aria-label="Main navigation">{main_link}{licence_link}</nav>'

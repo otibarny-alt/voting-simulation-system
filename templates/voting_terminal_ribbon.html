@@ -3,7 +3,7 @@
 <head>
  <meta charset="utf-8">
  <meta name="viewport" content="width=device-width,initial-scale=1">
- <title>Voting Terminal</title>
+ <title>Voting Terminal/Chombo cha Kupiga Kura</title>
  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='terminal-ribbon-2') }}">
  <script src="{{ url_for('static', filename='terminal_lease.js') }}" defer></script>
 </head>
@@ -13,8 +13,10 @@
 <div class=wrap>
  <div class=card>
   <div class="odm-verification-ribbon voting-terminal-ribbon">
-   <img class="voting-terminal-ribbon-logo" src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
-   <span>Voting Terminal</span>
+   {% if party_brand is not defined or party_brand.code == 'ODM' %}
+   <img class="voting-terminal-ribbon-logo voting-terminal-ribbon-odm" src="{{ url_for('static', filename='terminal_party_emblem.webp') }}" alt="Orange Democratic Movement" width="750" height="750">
+   {% endif %}
+   <span>Voting Terminal/<span lang="sw">Chombo cha Kupiga Kura</span></span>
    {% if party_brand is not defined or party_brand.code == 'ODM' %}
    <img class="voting-terminal-ribbon-logo voting-terminal-ribbon-necc" src="{{ url_for('static', filename='voting_terminal_necc_logo.png') }}" alt="National Elections Coordinating Committee" width="157" height="82">
    {% endif %}
@@ -35,9 +37,9 @@
   {% elif stream_ready and terminal_lock %}
    <form method=post action=/start id=voter_form>
     <div id=voter_panel>
-     <h3 class="next-voter-title">Next voter</h3>
+     <h3 class="next-voter-title">Next Voter/<span lang="sw">Mpiga Kura Mwingine</span></h3>
      <input name=serial_no id=serial_no class=voter-id-input placeholder='Enter membership serial number or National ID' required autocomplete=off autofocus>
-     <div class="approval-check-action-row"><button id="start_btn" class="approval-check-btn" type="submit">Verify the Voter</button></div>
+     <div class="approval-check-action-row"><button id="start_btn" class="approval-check-btn" type="submit">Verify/<span lang="sw">Jitambulishe</span></button></div>
      {% if error %}<div class="vote-error approval-result-error" role="alert">{{error}}</div>{% endif %}
     </div>
    </form>
@@ -72,7 +74,7 @@
    </div>
 
    <div class="blocked-voter-panel">
-    <h3 class="next-voter-title">Next voter</h3>
+    <h3 class="next-voter-title">Next Voter/<span lang="sw">Mpiga Kura Mwingine</span></h3>
     <input class="voter-id-input" placeholder="Enter membership serial number or National ID" disabled aria-disabled="true">
     <div class=actions><span></span><button type=button disabled aria-disabled="true">Verify voter photos</button></div>
     <div class="voter-entry-blocked">
