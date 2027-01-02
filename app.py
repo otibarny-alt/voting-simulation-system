@@ -7987,7 +7987,7 @@ def _validated_ballot_geo(filters):
          "polling_station_code":full_polling_station_code(station.get("poll_station_code"))}
 
 _BALLOT_PHOTO_CACHE={}
-def _ballot_candidate_photo(url):
+def _ballot_candidate_photo(url,scale=1):
  value=str(url or "").strip()
  if not value:return Paragraph("PHOTO",getSampleStyleSheet()["Normal"])
  absolute=urljoin(CANDIDATE_PORTAL_BASE_URL.rstrip("/")+"/",value)
@@ -8001,7 +8001,7 @@ def _ballot_candidate_photo(url):
    cached=b""
   _BALLOT_PHOTO_CACHE[absolute]=cached
  if not cached:return Paragraph("PHOTO",getSampleStyleSheet()["Normal"])
- return RLImage(BytesIO(cached),width=22*mm,height=26*mm,kind="proportional")
+ return RLImage(BytesIO(cached),width=22*mm*scale,height=26*mm*scale,kind="proportional")
 
 def _draw_emergency_ballot_watermark(canvas,doc):
  """Tile a faint ODM logo behind the content on every generated ballot page."""
@@ -8177,7 +8177,7 @@ def download_emergency_ballots_pdf():
       deputy_text=Paragraph(str(escape(mate.get("name") or ""))+"<br/>Deputy Governor",card_style)
       card_rows=[[
        [_ballot_candidate_photo(candidate.get("photo_url")),candidate_text],
-       [_ballot_candidate_photo(mate.get("photo_url")),deputy_text],
+       [_ballot_candidate_photo(mate.get("photo_url"),scale=2/3 if position=="governor" else 1),deputy_text],
        checkbox,
       ]]
      card=Table(card_rows,colWidths=[24*mm,24*mm,15*mm],

@@ -8,6 +8,9 @@
 .ballot-brand{text-align:center;margin:0 0 12px}
 .ballot-brand img{width:96px;height:96px;object-fit:contain}
 .ballot-vote-title{background:#f58220;color:#171717;text-align:center;padding:14px;border-radius:8px;margin:0 0 14px}
+.candidate-profile-card .governor-ticket-pair{grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:8px;align-items:start}
+.candidate-profile-card .governor-ticket-pair .candidate-photo-wrap{position:relative;box-sizing:border-box;width:100%;min-width:0;max-width:none;min-height:0;height:auto;aspect-ratio:4/5;overflow:hidden}
+.candidate-profile-card .governor-ticket-pair .candidate-photo-wrap img{position:absolute;inset:0;box-sizing:border-box;display:block;width:100%;height:100%;min-width:0;min-height:0;max-width:100%;max-height:100%;object-fit:contain}
 </style>
 <body class="voting-terminal-screen"><header><b>{{e.title}} — Training Ballot</b><span>Ballot {{step+1}} of {{total}}</span></header>
 <div class=demo>TRAINING / SIMULATION ONLY — not an official ballot.</div>
@@ -32,7 +35,7 @@
 <div class="candidate-profile-card">
  <input id="c{{loop.index}}" type=radio name=candidate required value="{{c.candidate_id}}" {% if selected==c.candidate_id %}checked{% endif %}>
  <label for="c{{loop.index}}">
-  <div{% if c.running_mate %} class="ballot-ticket-pair"{% endif %}>
+  <div{% if c.running_mate %} class="ballot-ticket-pair{% if e.key == 'governor' %} governor-ticket-pair{% endif %}"{% endif %}>
    <div class="ballot-ticket-person">
     <div class="candidate-photo-wrap">
      {% if c.photo_url %}<img src="{{c.photo_url}}" alt="{{c.name}}">{% else %}<div class="candidate-no-photo">No photo</div>{% endif %}
