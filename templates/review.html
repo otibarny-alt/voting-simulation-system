@@ -1,41 +1,54 @@
-<!doctype html><link rel=stylesheet href=/static/style.css><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
+<!doctype html><link rel=stylesheet href="/static/style.css?v=ballot-ribbon-2"><script src="/static/terminal_lease.js" defer></script><meta name=viewport content='width=device-width,initial-scale=1'>
+<style>
+.review-ticket-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;width:100%;margin-bottom:10px}
+.review-ticket-pair .review-ticket-person{min-width:0;text-align:center}
+.review-candidate-card .review-ticket-pair .review-photo{width:100%;max-width:160px;height:auto;aspect-ratio:4/5;margin-inline:auto}
+.review-ticket-pair .review-photo img{width:100%;height:100%;object-fit:cover}
+.review-candidate-card .review-ticket-pair .review-candidate-name{font-size:clamp(.85rem,1.6vw,1.05rem);overflow-wrap:anywhere}
+.final-save-actions .final-save-button{max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere}
+</style>
 <header><b>Review your nomination choices</b></header><div class=demo>TRAINING / SIMULATION ONLY.</div>
 <div class=wrap>
 <div class="odm-screen-header project-screen-brand">
- <img src="{{ url_for('static', filename='uda-terminal-logo.webp') }}" alt="United Democratic Alliance" class="odm-screen-header-image" style="width:clamp(3.5rem,12vw,6rem);height:auto;max-width:100%;object-fit:contain">
+ <img src="{{ url_for('static', filename='terminal_party_emblem.webp', v='review-odm1') }}" alt="Orange Democratic Movement" width="96" height="96" style="object-fit:contain">
 </div>
-<div class=card><h2>Review</h2>
+<div class=card><h2>Review/<span lang="sw">Hakikisha</span></h2>
 {% if error %}<div class="error"><b>{{ error }}</b></div>{% endif %}
 <div class="voter-confirm">
-  <div class="muted">Voter ID making these selections</div>
+  <div class="muted">Voter ID making these selections/<span lang="sw">Kitambulisho ambaye inafanya hii uchaguzi</span></div>
   <div class="voter-id">{{ voter_id }}</div>
-  <div class="muted">Please confirm this is your ID before saving the simulated ballot.</div>
+  <div class="muted">Please confirm this is your ID before saving the ballot/<span lang="sw">Tafadhali thibitisha kuwa hiki ni kitambulisho chako kabla ya kuhifadhi kura.</span></div>
 </div>
 
-<div class="review-help"><b>Confirm each category using the candidate photograph and name.</b></div>
+<div class="review-help"><b>Confirm each category using the candidate photograph and name/<span lang="sw">Thibitisha kila kategoria kwa kutumia picha na jina la mgombea.</span></b></div>
 
 <div class="review-candidate-grid">
 {% for e in elections %}
 {% set picked=choices.get(e.key) %}
 <div class="review-candidate-card">
-  <div class="review-election">{{e.title}}</div>
-  <div class="review-photo">
-    {% if picked.photo_url %}
-      <img src="{{picked.photo_url}}" alt="Photo of {{picked.name}}">
-    {% else %}
-      <div class="review-no-photo">No photo</div>
-    {% endif %}
+  <div class="review-election">{% if e.key == 'mna' %}MNA/<span lang="sw">Mbunge</span>{% else %}{{e.title}}{% endif %}</div>
+  {% set mate = picked.get('running_mate') if e.key == 'governor' else none %}
+  <div{% if mate %} class="review-ticket-pair"{% endif %}>
+  {% for person in ([picked, mate] if mate else [picked]) %}
+    <div class="review-ticket-person">
+      <div class="review-photo">
+        {% if person.photo_url %}<img src="{{ person.photo_url }}" alt="Photo of {{ person.name }}">
+        {% else %}<div class="review-no-photo">No photo</div>{% endif %}
+      </div>
+      <div class="review-candidate-name">{{ person.name }}</div>
+      {% if not loop.first %}<small>Running mate</small>{% endif %}
+    </div>
+  {% endfor %}
   </div>
-  <div class="review-candidate-name">{{picked.name}}</div>
   <a class="btn review-edit" href="/ballot/{{loop.index0}}">Change {{e.title}} choice</a>
 </div>
 {% endfor %}
 </div>
 
-<div class="final-save-note">FINAL STEP: Check your choices above, then press the button below to save this voter's completed simulated ballot.</div>
+<div class="final-save-note"><strong>FINAL STEP:</strong> Check your choices above, then press the button below to save this voter's completed simulated ballot/<br><span lang="sw"><strong>HATUA YA MWISHO:</strong> kagua chaguo zako hapo juu, kisha bonyeza kitufe kilicho hapa chini ili kuhifadhi kura ya majaribio iliyokamilishwa ya mpiga kura huyu.</span></div>
 <form method=post action=/cast>
   <div class="actions final-save-actions">
-    <button class="final-save-button" type=submit>SAVE SIMULATED BALLOT SET</button>
+    <button class="final-save-button" type=submit>FINISH VOTING/<span lang="sw">MALIZA KUPIGA KURA</span></button>
   </div>
 </form>
 </div></div>
